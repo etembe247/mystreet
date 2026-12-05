@@ -1,6 +1,4 @@
-import { n as init_performance, r as performance_default } from "./canvg+[...].mjs";
 //#region node_modules/maplibre-gl/dist/maplibre-gl.mjs
-init_performance();
 /**
 * MapLibre GL JS
 * @license 3-Clause BSD. Full text of license: https://github.com/maplibre/maplibre-gl-js/blob/v6.20.0/LICENSE.txt
@@ -920,7 +918,7 @@ var yn = new class {
 		this._frozenAt = null;
 	}
 	getCurrentTime() {
-		return this._frozenAt === null ? performance_default.now() : this._frozenAt;
+		return this._frozenAt === null ? performance.now() : this._frozenAt;
 	}
 	setNow(e) {
 		this._frozenAt = e;

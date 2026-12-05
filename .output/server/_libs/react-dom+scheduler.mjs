@@ -1,9 +1,6 @@
 import { t as __commonJSMin } from "../_runtime.mjs";
-import { n as init_performance, r as performance_default } from "./canvg+[...].mjs";
 import { r as require_react } from "./react+tanstack__react-query.mjs";
 import { n as require_react_dom } from "./@tanstack/react-router+[...].mjs";
-import processModule from "node:process";
-import { setImmediate } from "node:timers";
 //#region node_modules/scheduler/cjs/scheduler.production.js
 /**
 * @license React
@@ -15,7 +12,6 @@ import { setImmediate } from "node:timers";
 * LICENSE file in the root directory of this source tree.
 */
 var require_scheduler_production = /* @__PURE__ */ __commonJSMin(((exports) => {
-	init_performance();
 	function push(heap, node) {
 		var index = heap.length;
 		heap.push(node);
@@ -47,8 +43,8 @@ var require_scheduler_production = /* @__PURE__ */ __commonJSMin(((exports) => {
 		return 0 !== diff ? diff : a.id - b.id;
 	}
 	exports.unstable_now = void 0;
-	if ("object" === typeof performance_default && "function" === typeof performance_default.now) {
-		var localPerformance = performance_default;
+	if ("object" === typeof performance && "function" === typeof performance.now) {
+		var localPerformance = performance;
 		exports.unstable_now = function() {
 			return localPerformance.now();
 		};
@@ -275,7 +271,6 @@ var require_scheduler = /* @__PURE__ */ __commonJSMin(((exports, module) => {
 * LICENSE file in the root directory of this source tree.
 */
 var require_react_dom_client_production = /* @__PURE__ */ __commonJSMin(((exports) => {
-	init_performance();
 	var Scheduler = require_scheduler();
 	var React = require_react();
 	var ReactDOM = require_react_dom();
@@ -1849,8 +1844,8 @@ var require_react_dom_client_production = /* @__PURE__ */ __commonJSMin(((export
 				error
 			});
 			if (!window.dispatchEvent(event)) return;
-		} else if ("object" === typeof processModule && "function" === typeof processModule.emit) {
-			processModule.emit("uncaughtException", error);
+		} else if ("object" === typeof process && "function" === typeof process.emit) {
+			process.emit("uncaughtException", error);
 			return;
 		}
 		console.error(error);
@@ -8274,8 +8269,8 @@ var require_react_dom_client_production = /* @__PURE__ */ __commonJSMin(((export
 		}
 	}
 	function estimateBandwidth() {
-		if ("function" === typeof performance_default.getEntriesByType) {
-			for (var count = 0, bits = 0, resourceEntries = performance_default.getEntriesByType("resource"), i = 0; i < resourceEntries.length; i++) {
+		if ("function" === typeof performance.getEntriesByType) {
+			for (var count = 0, bits = 0, resourceEntries = performance.getEntriesByType("resource"), i = 0; i < resourceEntries.length; i++) {
 				var entry = resourceEntries[i], transferSize = entry.transferSize, initiatorType = entry.initiatorType, duration = entry.duration;
 				if (transferSize && duration && isLikelyStaticResource(initiatorType)) {
 					initiatorType = 0;

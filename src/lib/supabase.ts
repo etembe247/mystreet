@@ -1,8 +1,8 @@
 /**
  * The single Supabase client for MY STREET.
  *
- * The client is created once in `src/integrations/supabase/client.ts` (the
- * Lovable Cloud generated file) so every screen shares one auth session,
+ * The client is created once in `src/integrations/supabase/client.ts` so every
+ * screen shares one auth session,
  * one token refresh timer and one RLS-scoped connection. Creating a second
  * client here with createClient() would fork the session, so this module is
  * the stable import path for app code: `import { supabase } from "@/lib/supabase"`.

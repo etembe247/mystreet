@@ -1,7 +1,10 @@
 globalThis.__nitro_main__ = import.meta.url;
-import { n as HTTPError, r as defineLazyEventHandler, t as H3Core } from "./_libs/h3+rou3+srvx.mjs";
-import { t as HookableCore } from "./_libs/hookable.mjs";
-import { r as FastResponse } from "./_libs/h3-v2+rou3+srvx.mjs";
+import { i as serve, r as NodeResponse } from "./_libs/h3-v2+rou3+srvx.mjs";
+import { a as toEventHandler, i as defineLazyEventHandler, n as HTTPError, r as defineHandler, t as H3Core } from "./_libs/h3+rou3+srvx.mjs";
+import { i as withoutTrailingSlash, n as joinURL, r as withLeadingSlash, t as decodePath } from "./_libs/ufo.mjs";
+import { promises } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { dirname, resolve } from "node:path";
 //#region #nitro-vite-setup
 function lazyService(loader) {
 	let promise, mod;
@@ -14,8 +17,20 @@ function lazyService(loader) {
 var services = { ["ssr"]: lazyService(() => import("./_ssr/ssr.mjs")) };
 globalThis.__nitro_vite_envs__ = services;
 //#endregion
+//#region node_modules/nitro/dist/runtime/internal/route-rules.mjs
+var headers = ((m) => function headersRouteRule(event) {
+	for (const [key, value] of Object.entries(m.options || {})) event.res.headers.set(key, value);
+});
+//#endregion
 //#region #nitro/virtual/public-assets-data
 var public_assets_data_default = {
+	"/app.css": {
+		"type": "text/css; charset=utf-8",
+		"etag": "\"8057-mzVRzeQ5wamK0DbwYc5NKzVCxh8\"",
+		"mtime": "2026-12-01T19:34:41.768Z",
+		"size": 32855,
+		"path": "../public/app.css"
+	},
 	"/admin.css": {
 		"type": "text/css; charset=utf-8",
 		"etag": "\"204d-xQx6Kzjfls3iQ5/grT6ZMqE1dJI\"",
@@ -25,108 +40,24 @@ var public_assets_data_default = {
 	},
 	"/icon-192.png": {
 		"type": "image/png",
-		"etag": "\"411e-97JwnrvKowRdX0adVtDJqbMPL6Y\"",
-		"mtime": "2026-12-03T19:41:46.863Z",
-		"size": 16670,
+		"etag": "\"4c0-0TSdEJvLIQ5Cn4cz9RmKA0Xj+EA\"",
+		"mtime": "2026-12-05T13:04:01.949Z",
+		"size": 1216,
 		"path": "../public/icon-192.png"
-	},
-	"/manifest.webmanifest": {
-		"type": "application/manifest+json",
-		"etag": "\"1c6-6IDaINpJMF2dATpPSxosMHMpFGo\"",
-		"mtime": "2026-12-05T00:58:49.955Z",
-		"size": 454,
-		"path": "../public/manifest.webmanifest"
-	},
-	"/registerSW.js": {
-		"type": "text/javascript; charset=utf-8",
-		"etag": "\"86-uD38uo0sV8qINzJL85XzR0gDOlA\"",
-		"mtime": "2026-12-05T00:58:50.015Z",
-		"size": 134,
-		"path": "../public/registerSW.js"
-	},
-	"/icon-512.png": {
-		"type": "image/png",
-		"etag": "\"ebce-XeA+BdvG7BLCuZD4vqNyK7yYoCY\"",
-		"mtime": "2026-12-03T19:41:46.946Z",
-		"size": 60366,
-		"path": "../public/icon-512.png"
-	},
-	"/robots.txt": {
-		"type": "text/plain; charset=utf-8",
-		"etag": "\"a0-CKGXSIe7TSsqDTmGm/nY1t/o5d0\"",
-		"mtime": "2026-12-01T18:32:05.546Z",
-		"size": 160,
-		"path": "../public/robots.txt"
-	},
-	"/sw.js": {
-		"type": "text/javascript; charset=utf-8",
-		"etag": "\"672-wiXbe8AwfWo7vQdR0hXVABw02XE\"",
-		"mtime": "2026-12-01T21:02:10.917Z",
-		"size": 1650,
-		"path": "../public/sw.js"
-	},
-	"/theme.css": {
-		"type": "text/css; charset=utf-8",
-		"etag": "\"15f-oz6WbQG7Cr00/a7s6yvCTFOA66o\"",
-		"mtime": "2026-12-01T18:32:05.628Z",
-		"size": 351,
-		"path": "../public/theme.css"
 	},
 	"/favicon.ico": {
 		"type": "image/vnd.microsoft.icon",
-		"etag": "\"4f95-3RXc3p2mhEAs1WBwaIvE0Y0uu0Y\"",
-		"mtime": "2026-12-01T18:32:05.472Z",
-		"size": 20373,
+		"etag": "\"1108-V6jGZxct9cUOj0x2niYcmd4Pwto\"",
+		"mtime": "2026-12-05T13:04:03.883Z",
+		"size": 4360,
 		"path": "../public/favicon.ico"
 	},
-	"/assets/esm-2G661HHL.js": {
-		"type": "text/javascript; charset=utf-8",
-		"etag": "\"6e334-h3TZ1vEiqop95rdNaSCtmxTQ6eY\"",
-		"mtime": "2026-12-05T00:58:43.558Z",
-		"size": 451380,
-		"path": "../public/assets/esm-2G661HHL.js"
-	},
-	"/app.css": {
-		"type": "text/css; charset=utf-8",
-		"etag": "\"8057-mzVRzeQ5wamK0DbwYc5NKzVCxh8\"",
-		"mtime": "2026-12-01T19:34:41.768Z",
-		"size": 32855,
-		"path": "../public/app.css"
-	},
-	"/assets/adminCentre-D6K5IGXX.js": {
-		"type": "text/javascript; charset=utf-8",
-		"etag": "\"f8da-RgK2T5Qa1tK2zDhrxC9QMZr8V/o\"",
-		"mtime": "2026-12-05T00:58:43.012Z",
-		"size": 63706,
-		"path": "../public/assets/adminCentre-D6K5IGXX.js"
-	},
-	"/assets/groups-C1apyRs3.js": {
-		"type": "text/javascript; charset=utf-8",
-		"etag": "\"5da5-YdYHsOCSSSw2jP3rVdhKxaYj2sc\"",
-		"mtime": "2026-12-05T00:58:44.658Z",
-		"size": 23973,
-		"path": "../public/assets/groups-C1apyRs3.js"
-	},
-	"/assets/html2canvas-ydWbLPCJ.js": {
-		"type": "text/javascript; charset=utf-8",
-		"etag": "\"30b46-IP/zQEbfXqt4Hk0jNBNNzCpjikQ\"",
-		"mtime": "2026-12-05T00:58:44.796Z",
-		"size": 199494,
-		"path": "../public/assets/html2canvas-ydWbLPCJ.js"
-	},
-	"/assets/index.es-Bh5fFbl8.js": {
-		"type": "text/javascript; charset=utf-8",
-		"etag": "\"24f83-HFo9IL3lfNckDRdhILOR3UxEREk\"",
-		"mtime": "2026-12-05T00:58:45.512Z",
-		"size": 151427,
-		"path": "../public/assets/index.es-Bh5fFbl8.js"
-	},
-	"/assets/jspdf.es.min-DYeq6Esf.js": {
-		"type": "text/javascript; charset=utf-8",
-		"etag": "\"617e7-tzmqXH8mvQDjtPVXL+fd3TWWnSE\"",
-		"mtime": "2026-12-05T00:58:47.927Z",
-		"size": 399335,
-		"path": "../public/assets/jspdf.es.min-DYeq6Esf.js"
+	"/icon-512.png": {
+		"type": "image/png",
+		"etag": "\"f2c-qxbZ1N5G50FUMpLjnROLGPY53XY\"",
+		"mtime": "2026-12-05T13:04:01.918Z",
+		"size": 3884,
+		"path": "../public/icon-512.png"
 	},
 	"/features.css": {
 		"type": "text/css; charset=utf-8",
@@ -135,105 +66,209 @@ var public_assets_data_default = {
 		"size": 25776,
 		"path": "../public/features.css"
 	},
-	"/assets/EtembeMap-qvkd0SPb.css": {
+	"/robots.txt": {
+		"type": "text/plain; charset=utf-8",
+		"etag": "\"a0-CKGXSIe7TSsqDTmGm/nY1t/o5d0\"",
+		"mtime": "2026-12-01T18:32:05.546Z",
+		"size": 160,
+		"path": "../public/robots.txt"
+	},
+	"/registerSW.js": {
+		"type": "text/javascript; charset=utf-8",
+		"etag": "\"86-uD38uo0sV8qINzJL85XzR0gDOlA\"",
+		"mtime": "2026-12-05T13:28:57.871Z",
+		"size": 134,
+		"path": "../public/registerSW.js"
+	},
+	"/manifest.webmanifest": {
+		"type": "application/manifest+json",
+		"etag": "\"1c6-6IDaINpJMF2dATpPSxosMHMpFGo\"",
+		"mtime": "2026-12-05T13:28:57.839Z",
+		"size": 454,
+		"path": "../public/manifest.webmanifest"
+	},
+	"/theme.css": {
 		"type": "text/css; charset=utf-8",
-		"etag": "\"116ab-TE7TOz/rhGdRjRyxVWIvbAdOK7I\"",
-		"mtime": "2026-12-05T00:58:49.501Z",
-		"size": 71339,
-		"path": "../public/assets/EtembeMap-qvkd0SPb.css"
+		"etag": "\"15f-oz6WbQG7Cr00/a7s6yvCTFOA66o\"",
+		"mtime": "2026-12-01T18:32:05.628Z",
+		"size": 351,
+		"path": "../public/theme.css"
+	},
+	"/sw.js": {
+		"type": "text/javascript; charset=utf-8",
+		"etag": "\"672-wiXbe8AwfWo7vQdR0hXVABw02XE\"",
+		"mtime": "2026-12-01T21:02:10.917Z",
+		"size": 1650,
+		"path": "../public/sw.js"
+	},
+	"/assets/adminCentre-Cs52LUeg.js": {
+		"type": "text/javascript; charset=utf-8",
+		"etag": "\"f8ce-c3RmpIiSjKBn1M/DIsng8nxKkU4\"",
+		"mtime": "2026-12-05T13:28:50.422Z",
+		"size": 63694,
+		"path": "../public/assets/adminCentre-Cs52LUeg.js"
+	},
+	"/assets/admin-BUO9_oa3.js": {
+		"type": "text/javascript; charset=utf-8",
+		"etag": "\"4a3-Zi1361oZL8pJKZl8mL1uITwNICY\"",
+		"mtime": "2026-12-05T13:28:50.348Z",
+		"size": 1187,
+		"path": "../public/assets/admin-BUO9_oa3.js"
+	},
+	"/assets/callback-BVPU057H.js": {
+		"type": "text/javascript; charset=utf-8",
+		"etag": "\"3a1-3q3GPYMSmTRqvYZ1/2lcIwjTT1E\"",
+		"mtime": "2026-12-05T13:28:50.906Z",
+		"size": 929,
+		"path": "../public/assets/callback-BVPU057H.js"
+	},
+	"/assets/auth-Js37fgLN.js": {
+		"type": "text/javascript; charset=utf-8",
+		"etag": "\"f27-0eYAZ1z+4A7rqt9XikXMDIwof3U\"",
+		"mtime": "2026-12-05T13:28:50.842Z",
+		"size": 3879,
+		"path": "../public/assets/auth-Js37fgLN.js"
+	},
+	"/assets/esm-2G661HHL.js": {
+		"type": "text/javascript; charset=utf-8",
+		"etag": "\"6e334-h3TZ1vEiqop95rdNaSCtmxTQ6eY\"",
+		"mtime": "2026-12-05T13:28:50.963Z",
+		"size": 451380,
+		"path": "../public/assets/esm-2G661HHL.js"
+	},
+	"/assets/html2canvas-ydWbLPCJ.js": {
+		"type": "text/javascript; charset=utf-8",
+		"etag": "\"30b46-IP/zQEbfXqt4Hk0jNBNNzCpjikQ\"",
+		"mtime": "2026-12-05T13:28:52.983Z",
+		"size": 199494,
+		"path": "../public/assets/html2canvas-ydWbLPCJ.js"
+	},
+	"/assets/index.es-Bh5fFbl8.js": {
+		"type": "text/javascript; charset=utf-8",
+		"etag": "\"24f83-HFo9IL3lfNckDRdhILOR3UxEREk\"",
+		"mtime": "2026-12-05T13:28:54.061Z",
+		"size": 151427,
+		"path": "../public/assets/index.es-Bh5fFbl8.js"
+	},
+	"/assets/index-BWqAcn6w.js": {
+		"type": "text/javascript; charset=utf-8",
+		"etag": "\"51317-2cYsS/LTBqNp9viLmh6LCJOUZsQ\"",
+		"mtime": "2026-12-05T13:28:47.609Z",
+		"size": 332567,
+		"path": "../public/assets/index-BWqAcn6w.js"
 	},
 	"/assets/map-Dht8T6Fs.js": {
 		"type": "text/javascript; charset=utf-8",
 		"etag": "\"e9d-rB6FA4hYcLOZ2ufRgJluz/EBDa8\"",
-		"mtime": "2026-12-05T00:58:48.446Z",
+		"mtime": "2026-12-05T13:28:55.295Z",
 		"size": 3741,
 		"path": "../public/assets/map-Dht8T6Fs.js"
 	},
-	"/assets/payments-DsaticWV.js": {
+	"/assets/jspdf.es.min-gje0UJ6G.js": {
 		"type": "text/javascript; charset=utf-8",
-		"etag": "\"148c-27GNIGcHzEYM9jcW/FmV7KMu6To\"",
-		"mtime": "2026-12-05T00:58:48.501Z",
-		"size": 5260,
-		"path": "../public/assets/payments-DsaticWV.js"
+		"etag": "\"617e7-lwAC9QOUHQxx+/wmc4AvHzz1+3k\"",
+		"mtime": "2026-12-05T13:28:54.793Z",
+		"size": 399335,
+		"path": "../public/assets/jspdf.es.min-gje0UJ6G.js"
 	},
-	"/assets/admin-C_-dqU8E.js": {
+	"/assets/groups-BegqyydP.js": {
 		"type": "text/javascript; charset=utf-8",
-		"etag": "\"4ee-nUIP9yQHyy9XF7h2iUmoEy/IPVY\"",
-		"mtime": "2026-12-05T00:58:42.442Z",
-		"size": 1262,
-		"path": "../public/assets/admin-C_-dqU8E.js"
-	},
-	"/assets/purify.es-DSPQAeNy.js": {
-		"type": "text/javascript; charset=utf-8",
-		"etag": "\"7574-4fYwnsUhbukPA2FyzSk1ApAHr28\"",
-		"mtime": "2026-12-05T00:58:48.584Z",
-		"size": 30068,
-		"path": "../public/assets/purify.es-DSPQAeNy.js"
-	},
-	"/assets/index-CmxSfYmB.js": {
-		"type": "text/javascript; charset=utf-8",
-		"etag": "\"8818c-W/CJ6ARLcCQD11VlOkT00RdZahw\"",
-		"mtime": "2026-12-05T00:58:40.333Z",
-		"size": 557452,
-		"path": "../public/assets/index-CmxSfYmB.js"
+		"etag": "\"5da3-5XuefzecsY9LbmA+0PwQeLDmbuc\"",
+		"mtime": "2026-12-05T13:28:52.802Z",
+		"size": 23971,
+		"path": "../public/assets/groups-BegqyydP.js"
 	},
 	"/assets/maplibre-gl-worker-D_KrE9O9.js": {
 		"type": "text/javascript; charset=utf-8",
 		"etag": "\"877fb-wDMmFebE19ovDFZ/WPSo2Lf+iLs\"",
-		"mtime": "2026-12-05T00:58:49.524Z",
+		"mtime": "2026-12-05T13:28:57.221Z",
 		"size": 555003,
 		"path": "../public/assets/maplibre-gl-worker-D_KrE9O9.js"
 	},
-	"/assets/EtembeMap-Cwsowbku.js": {
+	"/assets/payments-DpMsjmGo.js": {
 		"type": "text/javascript; charset=utf-8",
-		"etag": "\"10e4e7-FiANNnNLBGuLKpbQuHV2ChpVsUI\"",
-		"mtime": "2026-12-05T00:58:42.209Z",
-		"size": 1107175,
-		"path": "../public/assets/EtembeMap-Cwsowbku.js"
+		"etag": "\"148a-wzUSlOOPlUllfIY7ee61K4KRGQ4\"",
+		"mtime": "2026-12-05T13:28:55.362Z",
+		"size": 5258,
+		"path": "../public/assets/payments-DpMsjmGo.js"
 	},
-	"/assets/rolldown-runtime-CbXtAM7H.js": {
+	"/assets/EtembeMap-D2x3H3m3.js": {
 		"type": "text/javascript; charset=utf-8",
-		"etag": "\"24d-+aXgvbJ1Wwcp2A8AXKIBByksYC8\"",
-		"mtime": "2026-12-05T00:58:48.864Z",
-		"size": 589,
-		"path": "../public/assets/rolldown-runtime-CbXtAM7H.js"
+		"etag": "\"10e50e-EFcclNZT7hE7D7oU/0s5HbcCWR4\"",
+		"mtime": "2026-12-05T13:28:50.272Z",
+		"size": 1107214,
+		"path": "../public/assets/EtembeMap-D2x3H3m3.js"
 	},
 	"/assets/react-GitiQ0dt.js": {
 		"type": "text/javascript; charset=utf-8",
 		"etag": "\"1d6c-xttla+CyHbaEgZ54OZLXoYVp98o\"",
-		"mtime": "2026-12-05T00:58:48.684Z",
+		"mtime": "2026-12-05T13:28:55.512Z",
 		"size": 7532,
 		"path": "../public/assets/react-GitiQ0dt.js"
 	},
-	"/assets/ui-BWdH9vh0.js": {
+	"/assets/rolldown-runtime-CbXtAM7H.js": {
 		"type": "text/javascript; charset=utf-8",
-		"etag": "\"1669-GfNfiMfFYgtqdF5Z1C26KCNml1c\"",
-		"mtime": "2026-12-05T00:58:49.424Z",
-		"size": 5737,
-		"path": "../public/assets/ui-BWdH9vh0.js"
+		"etag": "\"24d-+aXgvbJ1Wwcp2A8AXKIBByksYC8\"",
+		"mtime": "2026-12-05T13:28:55.560Z",
+		"size": 589,
+		"path": "../public/assets/rolldown-runtime-CbXtAM7H.js"
+	},
+	"/assets/routes-CXN40NsR.js": {
+		"type": "text/javascript; charset=utf-8",
+		"etag": "\"61bb-s69gZKPYR4ENj1wbYAK4ATe4RkM\"",
+		"mtime": "2026-12-05T13:28:55.593Z",
+		"size": 25019,
+		"path": "../public/assets/routes-CXN40NsR.js"
 	},
 	"/assets/typeof-B5XbjTb1.js": {
 		"type": "text/javascript; charset=utf-8",
 		"etag": "\"10f-yPXEOGyFHb1Ws7OoWyWNEEBz4mQ\"",
-		"mtime": "2026-12-05T00:58:49.340Z",
+		"mtime": "2026-12-05T13:28:56.934Z",
 		"size": 271,
 		"path": "../public/assets/typeof-B5XbjTb1.js"
 	},
-	"/assets/street-CWjxwBUB.js": {
+	"/assets/street-DnlZUXSw.js": {
 		"type": "text/javascript; charset=utf-8",
-		"etag": "\"3745b-UPc8wyYjORmy2pErj4l02nYk4OA\"",
-		"mtime": "2026-12-05T00:58:49.061Z",
-		"size": 226395,
-		"path": "../public/assets/street-CWjxwBUB.js"
+		"etag": "\"356b0-LdjK7z4Fywi3gF89kDDRqv2fbY4\"",
+		"mtime": "2026-12-05T13:28:55.725Z",
+		"size": 218800,
+		"path": "../public/assets/street-DnlZUXSw.js"
 	},
-	"/assets/routes-CLD-yNa5.js": {
+	"/assets/supabase-C516I8Jm.js": {
 		"type": "text/javascript; charset=utf-8",
-		"etag": "\"6184-rxNM2Yc5Z0IqbPGSXxTN7Ly0LeE\"",
-		"mtime": "2026-12-05T00:58:48.940Z",
-		"size": 24964,
-		"path": "../public/assets/routes-CLD-yNa5.js"
+		"etag": "\"35fc7-Mlqb6MfiLarlRNpgpqZUH/QVR2s\"",
+		"mtime": "2026-12-05T13:28:56.558Z",
+		"size": 221127,
+		"path": "../public/assets/supabase-C516I8Jm.js"
+	},
+	"/assets/ui-Baum4KJQ.js": {
+		"type": "text/javascript; charset=utf-8",
+		"etag": "\"1661-UgoJg3WLf9qf+ri8OwbMshflZug\"",
+		"mtime": "2026-12-05T13:28:57.063Z",
+		"size": 5729,
+		"path": "../public/assets/ui-Baum4KJQ.js"
+	},
+	"/assets/EtembeMap-qvkd0SPb.css": {
+		"type": "text/css; charset=utf-8",
+		"etag": "\"116ab-TE7TOz/rhGdRjRyxVWIvbAdOK7I\"",
+		"mtime": "2026-12-05T13:28:57.146Z",
+		"size": 71339,
+		"path": "../public/assets/EtembeMap-qvkd0SPb.css"
+	},
+	"/assets/purify.es-DSPQAeNy.js": {
+		"type": "text/javascript; charset=utf-8",
+		"etag": "\"7574-4fYwnsUhbukPA2FyzSk1ApAHr28\"",
+		"mtime": "2026-12-05T13:28:55.443Z",
+		"size": 30068,
+		"path": "../public/assets/purify.es-DSPQAeNy.js"
 	}
 };
+//#endregion
+//#region #nitro/virtual/public-assets-node
+function readAsset(id) {
+	const serverDir = dirname(fileURLToPath(globalThis.__nitro_main__));
+	return promises.readFile(resolve(serverDir, public_assets_data_default[id].path));
+}
 //#endregion
 //#region #nitro/virtual/public-assets
 var publicAssetBases = {};
@@ -242,10 +277,56 @@ function isPublicAssetURL(id = "") {
 	for (const base in publicAssetBases) if (id.startsWith(base)) return true;
 	return false;
 }
+function getAsset(id) {
+	return public_assets_data_default[id];
+}
 //#endregion
-//#region node_modules/nitro/dist/runtime/internal/route-rules.mjs
-var headers = ((m) => function headersRouteRule(event) {
-	for (const [key, value] of Object.entries(m.options || {})) event.res.headers.set(key, value);
+//#region node_modules/nitro/dist/runtime/internal/static.mjs
+var METHODS = /* @__PURE__ */ new Set(["HEAD", "GET"]);
+var EncodingMap = {
+	gzip: ".gz",
+	br: ".br",
+	zstd: ".zst"
+};
+var static_default = defineHandler((event) => {
+	if (event.req.method && !METHODS.has(event.req.method)) return;
+	let id = decodePath(withLeadingSlash(withoutTrailingSlash(event.url.pathname)));
+	let asset;
+	const encodings = [...(event.req.headers.get("accept-encoding") || "").split(",").map((e) => EncodingMap[e.trim()]).filter(Boolean).sort(), ""];
+	for (const encoding of encodings) for (const _id of [id + encoding, joinURL(id, "index.html" + encoding)]) {
+		const _asset = getAsset(_id);
+		if (_asset) {
+			asset = _asset;
+			id = _id;
+			break;
+		}
+	}
+	if (!asset) {
+		if (isPublicAssetURL(id)) {
+			event.res.headers.delete("Cache-Control");
+			throw new HTTPError({ status: 404 });
+		}
+		return;
+	}
+	if (encodings.length > 1) event.res.headers.append("Vary", "Accept-Encoding");
+	if (event.req.headers.get("if-none-match") === asset.etag) {
+		event.res.status = 304;
+		event.res.statusText = "Not Modified";
+		return "";
+	}
+	const ifModifiedSinceH = event.req.headers.get("if-modified-since");
+	const mtimeDate = new Date(asset.mtime);
+	if (ifModifiedSinceH && asset.mtime && new Date(ifModifiedSinceH) >= mtimeDate) {
+		event.res.status = 304;
+		event.res.statusText = "Not Modified";
+		return "";
+	}
+	if (asset.type) event.res.headers.set("Content-Type", asset.type);
+	if (asset.etag && !event.res.headers.has("ETag")) event.res.headers.set("ETag", asset.etag);
+	if (asset.mtime && !event.res.headers.has("Last-Modified")) event.res.headers.set("Last-Modified", mtimeDate.toUTCString());
+	if (asset.encoding && !event.res.headers.has("Content-Encoding")) event.res.headers.set("Content-Encoding", asset.encoding);
+	if (asset.size > 0 && !event.res.headers.has("Content-Length")) event.res.headers.set("Content-Length", asset.size.toString());
+	return readAsset(id);
 });
 //#endregion
 //#region #nitro/virtual/routing
@@ -282,12 +363,12 @@ var findRoute = /* @__PURE__ */ (() => {
 		};
 	});
 })();
-[].filter(Boolean);
+var globalMiddleware = [toEventHandler(static_default)].filter(Boolean);
 //#endregion
 //#region node_modules/nitro/dist/runtime/internal/error/prod.mjs
 var errorHandler = (error, event) => {
 	const res = defaultHandler(error, event);
-	return new FastResponse(typeof res.body === "string" ? res.body : JSON.stringify(res.body, null, 2), res);
+	return new NodeResponse(typeof res.body === "string" ? res.body : JSON.stringify(res.body, null, 2), res);
 };
 function defaultHandler(error, event) {
 	const unhandled = error.unhandled ?? !HTTPError.isError(error);
@@ -360,6 +441,7 @@ function createNitroApp() {
 function createH3App(config) {
 	const h3App = new H3Core(config);
 	h3App["~findRoute"] = (event) => findRoute(event.req.method, event.url.pathname);
+	h3App["~middleware"].push(...globalMiddleware);
 	h3App["~getMiddleware"] = (event, route) => {
 		const pathname = event.url.pathname;
 		const method = event.req.method;
@@ -367,6 +449,7 @@ function createH3App(config) {
 		const routeRules = getRouteRules(method, pathname);
 		event.context.routeRules = routeRules?.routeRules;
 		if (routeRules?.routeRuleMiddleware.length) middleware.push(...routeRules.routeRuleMiddleware);
+		middleware.push(...h3App["~middleware"]);
 		if (route?.data?.middleware?.length) middleware.push(...route.data.middleware);
 		return middleware;
 	};
@@ -382,12 +465,6 @@ function useNitroApp() {
 	globalThis.__nitro__ = globalThis.__nitro__ || {};
 	globalThis.__nitro__[APP_ID] = instance;
 	return instance;
-}
-function useNitroHooks() {
-	const nitroApp = useNitroApp();
-	const hooks = nitroApp.hooks;
-	if (hooks) return hooks;
-	return nitroApp.hooks = new HookableCore();
 }
 function getRouteRules(method, pathname) {
 	const m = findRouteRules(method, pathname);
@@ -427,83 +504,37 @@ function getRouteRules(method, pathname) {
 	};
 }
 //#endregion
-//#region node_modules/nitro/dist/presets/cloudflare/runtime/_module-handler.mjs
-function createHandler(hooks) {
-	const nitroApp = useNitroApp();
-	const nitroHooks = useNitroHooks();
-	return {
-		async fetch(request, env, context) {
-			globalThis.__env__ = env;
-			augmentReq(request, {
-				env,
-				context
-			});
-			const ctxExt = {};
-			const url = new URL(request.url);
-			if (hooks.fetch) {
-				const res = await hooks.fetch(request, env, context, url, ctxExt);
-				if (res) return res;
-			}
-			return await nitroApp.fetch(request);
-		},
-		scheduled(controller, env, context) {
-			globalThis.__env__ = env;
-			context.waitUntil(nitroHooks.callHook("cloudflare:scheduled", {
-				controller,
-				env,
-				context
-			}) || Promise.resolve());
-		},
-		email(message, env, context) {
-			globalThis.__env__ = env;
-			context.waitUntil(nitroHooks.callHook("cloudflare:email", {
-				message,
-				event: message,
-				env,
-				context
-			}) || Promise.resolve());
-		},
-		queue(batch, env, context) {
-			globalThis.__env__ = env;
-			context.waitUntil(nitroHooks.callHook("cloudflare:queue", {
-				batch,
-				event: batch,
-				env,
-				context
-			}) || Promise.resolve());
-		},
-		tail(traces, env, context) {
-			globalThis.__env__ = env;
-			context.waitUntil(nitroHooks.callHook("cloudflare:tail", {
-				traces,
-				env,
-				context
-			}) || Promise.resolve());
-		},
-		trace(traces, env, context) {
-			globalThis.__env__ = env;
-			context.waitUntil(nitroHooks.callHook("cloudflare:trace", {
-				traces,
-				env,
-				context
-			}) || Promise.resolve());
-		}
-	};
+//#region node_modules/nitro/dist/runtime/internal/error/hooks.mjs
+function _captureError(error, type) {
+	console.error(`[${type}]`, error);
+	useNitroApp().captureError?.(error, { tags: [type] });
 }
-function augmentReq(cfReq, ctx) {
-	const req = cfReq;
-	req.ip = cfReq.headers.get("cf-connecting-ip") || void 0;
-	req.runtime ??= { name: "cloudflare" };
-	req.runtime.cloudflare = {
-		...req.runtime.cloudflare,
-		...ctx
-	};
-	req.waitUntil = ctx.context?.waitUntil.bind(ctx.context);
+function trapUnhandledErrors() {
+	process.on("unhandledRejection", (error) => _captureError(error, "unhandledRejection"));
+	process.on("uncaughtException", (error) => _captureError(error, "uncaughtException"));
 }
 //#endregion
-//#region node_modules/nitro/dist/presets/cloudflare/runtime/cloudflare-module.mjs
-var cloudflare_module_default = createHandler({ fetch(cfRequest, env, context, url) {
-	if (env.ASSETS && isPublicAssetURL(url.pathname)) return env.ASSETS.fetch(cfRequest);
-} });
+//#region #nitro/virtual/tracing
+var tracingSrvxPlugins = [];
 //#endregion
-export { cloudflare_module_default as default };
+//#region node_modules/nitro/dist/presets/node/runtime/node-server.mjs
+var _parsedPort = Number.parseInt(process.env.NITRO_PORT ?? process.env.PORT ?? "");
+var port = Number.isNaN(_parsedPort) ? 3e3 : _parsedPort;
+var host = process.env.NITRO_HOST || process.env.HOST;
+var cert = process.env.NITRO_SSL_CERT;
+var key = process.env.NITRO_SSL_KEY;
+var nitroApp = useNitroApp();
+serve({
+	port,
+	hostname: host,
+	tls: cert && key ? {
+		cert,
+		key
+	} : void 0,
+	fetch: nitroApp.fetch,
+	plugins: [...tracingSrvxPlugins]
+});
+trapUnhandledErrors();
+var node_server_default = {};
+//#endregion
+export { node_server_default as default };

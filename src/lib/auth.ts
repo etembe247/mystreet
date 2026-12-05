@@ -6,7 +6,6 @@
  * inserting a duplicate row. Every function throws an Error whose message is
  * safe to show to the user.
  */
-import { lovable } from "@/integrations/lovable/index";
 import { db, supabase } from "@/lib/supabase";
 
 const USERNAME_RE = /^[a-z0-9_]{3,20}$/;
@@ -175,22 +174,17 @@ export async function signInWithEmail(email: string, password: string): Promise<
 }
 
 /**
- * Google sign-in through the project's existing Lovable Cloud OAuth bridge,
- * which already knows the configured redirect URIs. Returns the error instead
- * of throwing because the browser may be redirected mid-flow.
+ * Google sign-in through Supabase Auth. Returns the error instead of throwing
+ * because the browser may be redirected mid-flow.
  */
 export async function signInWithGoogle(): Promise<{ error: Error | null }> {
   try {
-    const result = await lovable.auth.signInWithOAuth("google", {
-      redirect_uri: window.location.origin,
+    const { error } = await supabase.auth.signInWithOAuth({
+      provider: "google",
+      options: { redirectTo: window.location.origin + "/auth/callback" },
     });
-    if (result.error) {
-      return {
-        error:
-          result.error instanceof Error
-            ? result.error
-            : new Error("Google sign-in failed. Please try again."),
-      };
+    if (error) {
+      return { error: error instanceof Error ? error : new Error("Google sign-in failed. Please try again.") };
     }
     return { error: null };
   } catch (error) {
