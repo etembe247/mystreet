@@ -1,0 +1,1000 @@
+  ) then
+    create policy "own wallet" on public.wallet_accounts
+      for select to authenticated using (user_id = auth.uid() or public.is_platform_admin());
+  end if;
+end $$;
+
+create table if not exists public.coin_transactions (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references public.profiles (id) on delete cascade,
+  bucket text not null check (bucket in ('purchased','promo','available','locked','pending','reserved','withdrawn','spent')),
+  kind text not null,
+  amount numeric(18,2) not null check (amount > 0),
+  direction text not null check (direction in ('credit','debit')),
+  balance_after numeric(18,2) not null default 0,
+  status text not null default 'posted' check (status in ('posted','pending','settled','reversed')),
+  reference text,
+  idempotency_key text unique,
+  description text not null default '',
+  actor_id uuid,
+  meta jsonb not null default '{}'::jsonb,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists coin_transactions_user_idx on public.coin_transactions (user_id, created_at desc);
+create index if not exists coin_transactions_kind_idx on public.coin_transactions (kind, created_at desc);
+
+grant select on public.coin_transactions to authenticated;
+grant all on public.coin_transactions to service_role;
+alter table public.coin_transactions enable row level security;
+
+do $$
+begin
+  if not exists (
+    select 1 from pg_policies
+    where schemaname = 'public' and tablename = 'coin_transactions' and policyname = 'own coin transactions'
+  ) then
+    create policy "own coin transactions" on public.coin_transactions
+      for select to authenticated using (user_id = auth.uid() or public.is_platform_admin());
+  end if;
+end $$;
+
+-- Profile columns required by the specification, mirrored from the wallet.
+alter table public.profiles add column if not exists is_monetized boolean not null default false;
+alter table public.profiles add column if not exists monetized_at timestamptz;
+alter table public.profiles add column if not exists coins_available numeric(18,2) not null default 0;
+alter table public.profiles add column if not exists coins_locked numeric(18,2) not null default 0;
+alter table public.profiles add column if not exists coins_pending numeric(18,2) not null default 0;
+alter table public.profiles add column if not exists total_followers integer not null default 0;
+alter table public.profiles add column if not exists active_followers integer not null default 0;
+alter table public.profiles add column if not exists referral_code text;
+alter table public.profiles add column if not exists referred_by uuid references public.profiles (id) on delete set null;
+alter table public.profiles add column if not exists last_active_at timestamptz;
+
+create unique index if not exists profiles_referral_code_key on public.profiles (lower(referral_code));
+
+-- Referral codes are generated in the database so two phones cannot collide.
+create or replace function public.make_referral_code()
+returns text language plpgsql volatile as $$
+declare _code text;
+begin
+  loop
+    _code := upper(substr(replace(gen_random_uuid()::text, '-', ''), 1, 8));
+    exit when not exists (select 1 from public.profiles where lower(referral_code) = lower(_code));
+  end loop;
+  return _code;
+end $$;
+
+create or replace function public.profiles_default_referral()
+returns trigger language plpgsql security definer set search_path = public as $$
+begin
+  if new.referral_code is null or btrim(new.referral_code) = '' then
+    new.referral_code := public.make_referral_code();
+  end if;
+  return new;
+end $$;
+
+drop trigger if exists profiles_default_referral on public.profiles;
+create trigger profiles_default_referral
+  before insert on public.profiles
+  for each row execute function public.profiles_default_referral();
+
+/* A wallet row must be created AFTER the profile exists (foreign key). */
+create or replace function public.profiles_open_wallet()
+returns trigger language plpgsql security definer set search_path = public as $$
+begin
+  insert into public.wallet_accounts (user_id) values (new.id) on conflict (user_id) do nothing;
+  return null;
+end $$;
+
+drop trigger if exists profiles_open_wallet on public.profiles;
+create trigger profiles_open_wallet
+  after insert on public.profiles
+  for each row execute function public.profiles_open_wallet();
+
+-- Every existing profile gets a code and a wallet.
+update public.profiles set referral_code = public.make_referral_code()
+ where referral_code is null or btrim(referral_code) = '';
+insert into public.wallet_accounts (user_id)
+select id from public.profiles on conflict (user_id) do nothing;
+
+-- Clients may edit their profile, but never a financial column.
+create or replace function public.guard_profile_finance()
+returns trigger language plpgsql security definer set search_path = public as $$
+begin
+  if coalesce(current_setting('my_street.finance', true), '') = 'on'
+     or auth.uid() is null then
+    return new;
+  end if;
+
+  new.is_monetized := old.is_monetized;
+  new.monetized_at := old.monetized_at;
+  new.coins_available := old.coins_available;
+  new.coins_locked := old.coins_locked;
+  new.coins_pending := old.coins_pending;
+  new.total_followers := old.total_followers;
+  new.active_followers := old.active_followers;
+  new.referral_code := old.referral_code;
+  new.referred_by := old.referred_by;
+  return new;
+end $$;
+
+drop trigger if exists profiles_guard_finance on public.profiles;
+create trigger profiles_guard_finance
+  before update on public.profiles
+  for each row execute function public.guard_profile_finance();
+
+-- ----------------------------------------------------------------------------
+-- 2. The single ledger primitive. Every coin movement goes through here.
+-- ----------------------------------------------------------------------------
+create or replace function public.ledger_apply(
+  _user uuid,
+  _bucket text,
+  _delta numeric,
+  _kind text,
+  _idempotency text,
+  _description text,
+  _reference text default null,
+  _status text default 'posted',
+  _actor uuid default null,
+  _meta jsonb default '{}'::jsonb
+) returns uuid
+language plpgsql security definer set search_path = public as $$
+declare
+  _id uuid;
+  _col text;
+  _balance numeric;
+  _lifetime boolean := false;
+begin
+  if _user is null then raise exception 'A user is required'; end if;
+  if _delta = 0 then return null; end if;
+
+  if _idempotency is not null then
+    select id into _id from public.coin_transactions where idempotency_key = _idempotency;
+    if _id is not null then return _id; end if;
+  end if;
+
+  case _bucket
+    when 'purchased' then _col := 'coins_purchased';
+    when 'promo'     then _col := 'coins_promo';
+    when 'available' then _col := 'coins_available';
+    when 'locked'    then _col := 'coins_locked';
+    when 'pending'   then _col := 'coins_pending';
+    when 'reserved'  then _col := 'coins_reserved';
+    when 'withdrawn' then _col := 'coins_withdrawn';
+    when 'spent'     then _col := 'coins_spent';
+    else raise exception 'Unknown coin bucket %', _bucket;
+  end case;
+
+  perform set_config('my_street.finance', 'on', true);
+
+  insert into public.wallet_accounts (user_id) values (_user)
+  on conflict (user_id) do nothing;
+
+  perform 1 from public.wallet_accounts where user_id = _user for update;
+
+  execute format(
+    'update public.wallet_accounts set %I = %I + $1, updated_at = now() where user_id = $2',
+    _col, _col
+  ) using _delta, _user;
+
+  execute format('select %I from public.wallet_accounts where user_id = $1', _col)
+    into _balance using _user;
+
+  if _balance < 0 then
+    raise exception 'Not enough coins in %', _bucket;
+  end if;
+
+  if _bucket in ('available','locked') and _delta > 0 then
+    _lifetime := true;
+  end if;
+
+  update public.wallet_accounts
+     set lifetime_earned = lifetime_earned + case when _lifetime then _delta else 0 end
+   where user_id = _user;
+
+  insert into public.coin_transactions
+    (user_id, bucket, kind, amount, direction, balance_after, status, reference,
+     idempotency_key, description, actor_id, meta)
+  values
+    (_user, _bucket, _kind, abs(_delta), case when _delta > 0 then 'credit' else 'debit' end,
+     _balance, coalesce(_status, 'posted'), _reference, _idempotency,
+     coalesce(_description, ''), _actor, coalesce(_meta, '{}'::jsonb))
+  returning id into _id;
+
+  update public.profiles p
+     set coins_available = w.coins_available,
+         coins_locked = w.coins_locked,
+         coins_pending = w.coins_pending
+    from public.wallet_accounts w
+   where w.user_id = p.id and p.id = _user;
+
+  return _id;
+end $$;
+revoke all on function public.ledger_apply(uuid,text,numeric,text,text,text,text,text,uuid,jsonb) from public;
+
+-- Spend coins: purchased first, then promo, then released earnings.
+create or replace function public.spend_coins(
+  _user uuid,
+  _amount numeric,
+  _kind text,
+  _idempotency text,
+  _description text,
+  _reference text default null,
+  _actor uuid default null,
+  _meta jsonb default '{}'::jsonb
+) returns numeric
+language plpgsql security definer set search_path = public as $$
+declare
+  _need numeric := round(_amount, 2);
+  _take numeric;
+  _wa public.wallet_accounts;
+begin
+  if _need is null or _need <= 0 then raise exception 'Invalid amount'; end if;
+  /* The ':s' row is the "spent" marker written last by every completed spend. */
+  if _idempotency is not null and exists (
+    select 1 from public.coin_transactions where idempotency_key = _idempotency || ':s'
+  ) then
+    return 0;
+  end if;
+
+  insert into public.wallet_accounts (user_id) values (_user)
+  on conflict (user_id) do nothing;
+  select * into _wa from public.wallet_accounts where user_id = _user for update;
+
+  if (_wa.coins_purchased + _wa.coins_promo + _wa.coins_available) < _need then
+    raise exception 'Not enough coins. You need % coins.', _need;
+  end if;
+
+  _take := least(_wa.coins_purchased, _need);
+  if _take > 0 then
+    perform public.ledger_apply(_user, 'purchased', -_take, _kind, _idempotency || ':p', _description, _reference, 'posted', _actor, _meta);
+    _need := _need - _take;
+  end if;
+
+  if _need > 0 then
+    _take := least(_wa.coins_promo, _need);
+    if _take > 0 then
+      perform public.ledger_apply(_user, 'promo', -_take, _kind, _idempotency || ':b', _description, _reference, 'posted', _actor, _meta);
+      _need := _need - _take;
+    end if;
+  end if;
+
+  if _need > 0 then
+    perform public.ledger_apply(_user, 'available', -_need, _kind, _idempotency || ':a', _description, _reference, 'posted', _actor, _meta);
+  end if;
+
+  perform public.ledger_apply(_user, 'spent', round(_amount, 2), _kind, _idempotency || ':s', _description, _reference, 'posted', _actor, _meta);
+
+  return round(_amount, 2);
+end $$;
+revoke all on function public.spend_coins(uuid,numeric,text,text,text,text,uuid,jsonb) from public;
+
+-- ----------------------------------------------------------------------------
+-- 3. User follows (needed for follower rewards)
+-- ----------------------------------------------------------------------------
+create table if not exists public.user_follows (
+  follower_id uuid not null default auth.uid() references public.profiles (id) on delete cascade,
+  following_id uuid not null references public.profiles (id) on delete cascade,
+  created_at timestamptz not null default now(),
+  primary key (follower_id, following_id),
+  constraint user_follows_not_self check (follower_id <> following_id)
+);
+
+create index if not exists user_follows_following_idx on public.user_follows (following_id);
+
+grant select, insert, delete on public.user_follows to authenticated;
+grant all on public.user_follows to service_role;
+alter table public.user_follows enable row level security;
+
+do $$
+begin
+  if not exists (
+    select 1 from pg_policies
+    where schemaname = 'public' and tablename = 'user_follows' and policyname = 'read user follows'
+  ) then
+    create policy "read user follows" on public.user_follows for select to authenticated using (true);
+  end if;
+  if not exists (
+    select 1 from pg_policies
+    where schemaname = 'public' and tablename = 'user_follows' and policyname = 'follow a user'
+  ) then
+    create policy "follow a user" on public.user_follows for insert to authenticated
+      with check (follower_id = auth.uid() and follower_id <> following_id);
+  end if;
+  if not exists (
+    select 1 from pg_policies
+    where schemaname = 'public' and tablename = 'user_follows' and policyname = 'unfollow a user'
+  ) then
+    create policy "unfollow a user" on public.user_follows for delete to authenticated
+      using (follower_id = auth.uid());
+  end if;
+end $$;
+
+create or replace function public.user_follows_count()
+returns trigger language plpgsql security definer set search_path = public as $$
+declare _target uuid;
+begin
+  if tg_op = 'DELETE' then _target := old.following_id; else _target := new.following_id; end if;
+  perform set_config('my_street.finance', 'on', true);
+  update public.profiles
+     set total_followers = (select count(*) from public.user_follows where following_id = _target)
+   where id = _target;
+  return null;
+end $$;
+
+drop trigger if exists user_follows_count on public.user_follows;
+create trigger user_follows_count
+  after insert or delete on public.user_follows
+  for each row execute function public.user_follows_count();
+
+-- Called by the app whenever a signed-in user opens it: powers "active follower".
+create or replace function public.touch_activity()
+returns void language sql security definer set search_path = public as $$
+  update public.profiles set last_active_at = now() where id = auth.uid();
+$$;
+revoke all on function public.touch_activity() from public;
+grant execute on function public.touch_activity() to authenticated;
+
+-- ----------------------------------------------------------------------------
+-- 4. Referrals
+-- ----------------------------------------------------------------------------
+create table if not exists public.referrals (
+  id uuid primary key default gen_random_uuid(),
+  inviter_id uuid not null references public.profiles (id) on delete cascade,
+  invitee_id uuid not null unique references public.profiles (id) on delete cascade,
+  code text not null,
+  status text not null default 'pending' check (status in ('pending','rewarded','rejected')),
+  inviter_reward numeric(18,2) not null default 5,
+  invitee_reward numeric(18,2) not null default 2,
+  rewarded_at timestamptz,
+  created_at timestamptz not null default now(),
+  constraint referrals_not_self check (inviter_id <> invitee_id)
+);
+
+create index if not exists referrals_inviter_idx on public.referrals (inviter_id, created_at desc);
+
+grant select on public.referrals to authenticated;
+grant all on public.referrals to service_role;
+alter table public.referrals enable row level security;
+
+do $$
+begin
+  if not exists (
+    select 1 from pg_policies
+    where schemaname = 'public' and tablename = 'referrals' and policyname = 'own referrals'
+  ) then
+    create policy "own referrals" on public.referrals for select to authenticated
+      using (inviter_id = auth.uid() or invitee_id = auth.uid() or public.is_platform_admin());
+  end if;
+end $$;
+
+/*
+ * Attach the caller to the person who invited them. Rewards are only paid when
+ * the invitee's email is confirmed, and only once. Both rewards are LOCKED
+ * until each account activates monetization.
+ */
+create or replace function public.apply_referral(_code text)
+returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare
+  _me uuid := auth.uid();
+  _inviter uuid;
+  _confirmed timestamptz;
+begin
+  if _me is null then raise exception 'Sign in first'; end if;
+  if exists (select 1 from public.referrals where invitee_id = _me) then
+    return jsonb_build_object('ok', false, 'reason', 'already_referred');
+  end if;
+
+  select id into _inviter from public.profiles
+   where lower(referral_code) = lower(btrim(_code)) limit 1;
+
+  if _inviter is null then return jsonb_build_object('ok', false, 'reason', 'unknown_code'); end if;
+  if _inviter = _me then return jsonb_build_object('ok', false, 'reason', 'self_referral'); end if;
+
+  if to_regclass('auth.users') is not null then
+    execute 'select email_confirmed_at from auth.users where id = $1' into _confirmed using _me;
+  end if;
+
+  insert into public.referrals (inviter_id, invitee_id, code, status)
+  values (_inviter, _me, upper(btrim(_code)), 'pending');
+
+  update public.profiles set referred_by = _inviter where id = _me;
+
+  if _confirmed is null then
+    return jsonb_build_object('ok', true, 'status', 'pending');
+  end if;
+
+  return public.grant_referral_rewards(_me);
+end $$;
+revoke all on function public.apply_referral(text) from public;
+grant execute on function public.apply_referral(text) to authenticated;
+
+create or replace function public.grant_referral_rewards(_invitee uuid)
+returns jsonb language plpgsql security definer set search_path = public as $$
+declare _ref public.referrals;
+begin
+  select * into _ref from public.referrals
+   where invitee_id = _invitee and status = 'pending' for update;
+  if _ref.id is null then return jsonb_build_object('ok', false, 'reason', 'nothing_pending'); end if;
+
+  perform public.ledger_apply(_ref.inviter_id, 'locked', _ref.inviter_reward, 'referral_reward',
+    'referral:inviter:' || _ref.id, 'Referral reward for an invited neighbour', _ref.id::text);
+  perform public.ledger_apply(_ref.invitee_id, 'locked', _ref.invitee_reward, 'referral_reward',
+    'referral:invitee:' || _ref.id, 'Welcome reward for joining through an invitation', _ref.id::text);
+
+  update public.referrals set status = 'rewarded', rewarded_at = now() where id = _ref.id;
+
+  insert into public.notifications (user_id, kind, title, body)
+  values (_ref.inviter_id, 'referral_reward', 'Referral reward',
+          _ref.inviter_reward || ' coins are locked in your wallet until you activate monetization.')
+  on conflict do nothing;
+
+  return jsonb_build_object('ok', true, 'status', 'rewarded');
+end $$;
+revoke all on function public.grant_referral_rewards(uuid) from public;
+
+-- ----------------------------------------------------------------------------
+-- 5. Monetization activation (50 coins, once)
+-- ----------------------------------------------------------------------------
+create or replace function public.activate_monetization()
+returns jsonb language plpgsql security definer set search_path = public as $$
+declare
+  _me uuid := auth.uid();
+  _profile public.profiles;
+  _locked numeric;
+begin
+  if _me is null then raise exception 'Sign in first'; end if;
+
+  select * into _profile from public.profiles where id = _me for update;
+  if _profile.is_monetized then
+    return jsonb_build_object('ok', false, 'reason', 'already_monetized');
+  end if;
+
+  perform public.spend_coins(_me, 50, 'monetization_fee', 'monetization:' || _me,
+    'One-time monetization activation', null, _me);
+
+  select coins_locked into _locked from public.wallet_accounts where user_id = _me;
+
+  perform set_config('my_street.finance', 'on', true);
+  update public.profiles set is_monetized = true, monetized_at = now() where id = _me;
+
+  if coalesce(_locked, 0) > 0 then
+    perform public.ledger_apply(_me, 'locked', -_locked, 'monetization_release',
+      'monetization-release:' || _me, 'Locked rewards released after activation');
+    perform public.ledger_apply(_me, 'available', _locked, 'monetization_release',
+      'monetization-release-in:' || _me, 'Locked rewards released after activation');
+  end if;
+
+  insert into public.notifications (user_id, kind, title, body)
+  values (_me, 'monetization', 'Monetization active',
+          'Your wallet is open. Locked rewards were released to your available balance.');
+
+  return jsonb_build_object('ok', true, 'released', coalesce(_locked, 0));
+end $$;
+revoke all on function public.activate_monetization() from public;
+grant execute on function public.activate_monetization() to authenticated;
+
+create or replace function public.wallet_summary()
+returns jsonb language plpgsql stable security definer set search_path = public as $$
+declare _wa public.wallet_accounts; _p public.profiles;
+begin
+  if auth.uid() is null then raise exception 'Sign in first'; end if;
+  select * into _wa from public.wallet_accounts where user_id = auth.uid();
+  select * into _p from public.profiles where id = auth.uid();
+
+  return jsonb_build_object(
+    'purchased', coalesce(_wa.coins_purchased, 0),
+    'promo', coalesce(_wa.coins_promo, 0),
+    'available', coalesce(_wa.coins_available, 0),
+    'locked', coalesce(_wa.coins_locked, 0),
+    'pending', coalesce(_wa.coins_pending, 0),
+    'reserved', coalesce(_wa.coins_reserved, 0),
+    'lifetime_earned', coalesce(_wa.lifetime_earned, 0),
+    'spent', coalesce(_wa.coins_spent, 0),
+    'withdrawn', coalesce(_wa.coins_withdrawn, 0),
+    'is_monetized', coalesce(_p.is_monetized, false),
+    'referral_code', _p.referral_code,
+    'total_followers', coalesce(_p.total_followers, 0),
+    'active_followers', coalesce(_p.active_followers, 0)
+  );
+end $$;
+revoke all on function public.wallet_summary() from public;
+grant execute on function public.wallet_summary() to authenticated;
+
+-- ----------------------------------------------------------------------------
+-- 6. Post engagement events + daily settlement
+-- ----------------------------------------------------------------------------
+create table if not exists public.post_events (
+  id uuid primary key default gen_random_uuid(),
+  post_id uuid not null references public.posts (id) on delete cascade,
+  owner_id uuid not null references public.profiles (id) on delete cascade,
+  actor_id uuid not null references public.profiles (id) on delete cascade,
+  kind text not null check (kind in ('view','like','comment','share')),
+  event_day date not null default current_date,
+  dedupe text not null,
+  created_at timestamptz not null default now(),
+  constraint post_events_not_self check (owner_id <> actor_id)
+);
+
+create unique index if not exists post_events_dedupe_key on public.post_events (dedupe);
+create index if not exists post_events_day_idx on public.post_events (event_day, kind);
+create index if not exists post_events_owner_idx on public.post_events (owner_id, event_day);
+
+grant select on public.post_events to authenticated;
+grant all on public.post_events to service_role;
+alter table public.post_events enable row level security;
+
+do $$
+begin
+  if not exists (
+    select 1 from pg_policies
+    where schemaname = 'public' and tablename = 'post_events' and policyname = 'own post events'
+  ) then
+    create policy "own post events" on public.post_events for select to authenticated
+      using (owner_id = auth.uid());
+  end if;
+end $$;
+
+create or replace function public.record_post_event(_post uuid, _kind text, _dedupe_extra text default null)
+returns jsonb language plpgsql security definer set search_path = public as $$
+declare
+  _me uuid := auth.uid();
+  _owner uuid;
+  _today date := current_date;
+  _key text;
+  _count integer;
+begin
+  if _me is null then raise exception 'Sign in first'; end if;
+  if _kind not in ('view','like','comment','share') then raise exception 'Unknown event'; end if;
+
+  select author_id into _owner from public.posts where id = _post and hidden = false;
+  if _owner is null then return jsonb_build_object('ok', false, 'reason', 'not_found'); end if;
+  if _owner = _me then return jsonb_build_object('ok', false, 'reason', 'self'); end if;
+
+  if _kind = 'view' then
+    _key := 'view:' || _post || ':' || _me || ':' || _today;
+  elsif _kind = 'like' then
+    _key := 'like:' || _post || ':' || _me;
+  elsif _kind = 'share' then
+    _key := 'share:' || _post || ':' || _me || ':' || coalesce(_dedupe_extra, _today::text);
+  else
+    _key := 'comment:' || _post || ':' || _me || ':' || coalesce(_dedupe_extra, gen_random_uuid()::text);
+  end if;
+
+  if exists (select 1 from public.post_events where dedupe = _key) then
+    return jsonb_build_object('ok', false, 'reason', 'duplicate');
+  end if;
+
+  if _kind = 'comment' then
+    select count(*) into _count from public.post_events
+     where post_id = _post and actor_id = _me and kind = 'comment' and event_day = _today;
+    if _count >= 3 then return jsonb_build_object('ok', false, 'reason', 'daily_cap'); end if;
+  end if;
+
+  insert into public.post_events (post_id, owner_id, actor_id, kind, event_day, dedupe)
+  values (_post, _owner, _me, _kind, _today, _key);
+
+  return jsonb_build_object('ok', true);
+end $$;
+revoke all on function public.record_post_event(uuid,text,text) from public;
+grant execute on function public.record_post_event(uuid,text,text) to authenticated;
+
+-- Reactions and comments feed the same event stream automatically.
+create or replace function public.reactions_record_event()
+returns trigger language plpgsql security definer set search_path = public as $$
+declare _owner uuid;
+begin
+  select author_id into _owner from public.posts where id = new.post_id;
+  if _owner is not null and _owner <> new.user_id then
+    insert into public.post_events (post_id, owner_id, actor_id, kind, dedupe)
+    values (new.post_id, _owner, new.user_id, 'like', 'like:' || new.post_id || ':' || new.user_id)
+    on conflict (dedupe) do nothing;
+  end if;
+  return null;
+end $$;
+
+drop trigger if exists reactions_record_event on public.reactions;
+create trigger reactions_record_event
+  after insert on public.reactions
+  for each row execute function public.reactions_record_event();
+
+create or replace function public.comments_record_event()
+returns trigger language plpgsql security definer set search_path = public as $$
+declare _owner uuid; _count integer;
+begin
+  select author_id into _owner from public.posts where id = new.post_id;
+  if _owner is null or _owner = new.author_id then return null; end if;
+
+  select count(*) into _count from public.post_events
+   where post_id = new.post_id and actor_id = new.author_id
+     and kind = 'comment' and event_day = current_date;
+  if _count >= 3 then return null; end if;
+
+  insert into public.post_events (post_id, owner_id, actor_id, kind, dedupe)
+  values (new.post_id, _owner, new.author_id, 'comment', 'comment:' || new.id)
+  on conflict (dedupe) do nothing;
+  return null;
+end $$;
+
+drop trigger if exists comments_record_event on public.comments;
+create trigger comments_record_event
+  after insert on public.comments
+  for each row execute function public.comments_record_event();
+
+create table if not exists public.post_earnings (
+  id uuid primary key default gen_random_uuid(),
+  post_id uuid not null references public.posts (id) on delete cascade,
+  owner_id uuid not null references public.profiles (id) on delete cascade,
+  event_day date not null,
+  views integer not null default 0,
+  likes integer not null default 0,
+  comments integer not null default 0,
+  shares integer not null default 0,
+  raw_total numeric(18,4) not null default 0,
+  amount numeric(18,2) not null default 0,
+  status text not null default 'pending' check (status in ('pending','available','paid')),
+  release_at timestamptz not null default (now() + interval '3 days'),
+  settled_at timestamptz not null default now(),
+  unique (post_id, event_day)
+);
+
+create index if not exists post_earnings_owner_idx on public.post_earnings (owner_id, event_day desc);
+create index if not exists post_earnings_release_idx on public.post_earnings (status, release_at);
+
+grant select on public.post_earnings to authenticated;
+grant all on public.post_earnings to service_role;
+alter table public.post_earnings enable row level security;
+
+do $$
+begin
+  if not exists (
+    select 1 from pg_policies
+    where schemaname = 'public' and tablename = 'post_earnings' and policyname = 'own post earnings'
+  ) then
+    create policy "own post earnings" on public.post_earnings for select to authenticated
+      using (owner_id = auth.uid() or public.is_platform_admin());
+  end if;
+end $$;
+
+create or replace function public.settle_post_earnings(_day date default (current_date - 1))
+returns jsonb language plpgsql security definer set search_path = public as $$
+declare _row record; _settled integer := 0;
+begin
+  for _row in
+    select post_id, owner_id,
+           count(*) filter (where kind = 'view') as views,
+           count(*) filter (where kind = 'like') as likes,
+           count(*) filter (where kind = 'comment') as comments,
+           count(*) filter (where kind = 'share') as shares
+      from public.post_events
+     where event_day = _day
+     group by post_id, owner_id
+  loop
+    continue when exists (
+      select 1 from public.post_earnings where post_id = _row.post_id and event_day = _day
+    );
+
+    insert into public.post_earnings
+      (post_id, owner_id, event_day, views, likes, comments, shares, raw_total, amount, status, release_at)
+    values (
+      _row.post_id, _row.owner_id, _day, _row.views, _row.likes, _row.comments, _row.shares,
+      round(_row.views * 0.03 + _row.likes * 0.01 + _row.comments * 0.02 + _row.shares * 0.04, 4),
+      floor(round(_row.views * 0.03 + _row.likes * 0.01 + _row.comments * 0.02 + _row.shares * 0.04, 4)),
+      'pending', now() + interval '3 days'
+    );
+
+    perform public.ledger_apply(
+      _row.owner_id, 'pending',
+      floor(round(_row.views * 0.03 + _row.likes * 0.01 + _row.comments * 0.02 + _row.shares * 0.04, 4)),
+      'post_earning', 'post-earning:' || _row.post_id || ':' || _day,
+      'Post engagement for ' || _day, _row.post_id::text
+    );
+
+    _settled := _settled + 1;
+  end loop;
+
+  return jsonb_build_object('day', _day, 'settled', _settled);
+end $$;
+revoke all on function public.settle_post_earnings(date) from public;
+
+create or replace function public.release_due_earnings()
+returns jsonb language plpgsql security definer set search_path = public as $$
+declare _row record; _released integer := 0; _amount numeric;
+begin
+  for _row in
+    select * from public.post_earnings
+     where status = 'pending' and release_at <= now() for update
+  loop
+    update public.post_earnings set status = 'available' where id = _row.id;
+
+    perform public.ledger_apply(_row.owner_id, 'pending', -_row.amount, 'earning_release',
+      'release-out:' || _row.id, 'Release of post earnings', _row.post_id::text);
+    perform public.ledger_apply(_row.owner_id, 'available', _row.amount, 'earning_release',
+      'release-in:' || _row.id, 'Release of post earnings', _row.post_id::text);
+
+    _released := _released + 1;
+  end loop;
+
+  for _row in
+    select * from public.group_earnings
+     where status = 'pending' and release_at <= now() for update
+  loop
+    _amount := _row.amount;
+    update public.group_earnings set status = 'available' where id = _row.id;
+
+    perform public.ledger_apply(_row.owner_id, 'pending', -_amount, 'earning_release',
+      'release-group-out:' || _row.id, 'Release of group earnings', _row.group_id::text);
+    perform public.ledger_apply(_row.owner_id, 'available', _amount, 'earning_release',
+      'release-group-in:' || _row.id, 'Release of group earnings', _row.group_id::text);
+
+    _released := _released + 1;
+  end loop;
+
+  for _row in
+    select * from public.follower_rewards
+     where status = 'pending' and release_at <= now() for update
+  loop
+    _amount := _row.reward;
+    update public.follower_rewards set status = 'available' where id = _row.id;
+
+    perform public.ledger_apply(_row.user_id, 'pending', -_amount, 'earning_release',
+      'release-follower-out:' || _row.id, 'Release of follower reward', _row.month::text);
+    perform public.ledger_apply(_row.user_id, 'available', _amount, 'earning_release',
+      'release-follower-in:' || _row.id, 'Release of follower reward', _row.month::text);
+
+    _released := _released + 1;
+  end loop;
+
+  return jsonb_build_object('released', _released);
+end $$;
+revoke all on function public.release_due_earnings() from public;
+
+-- ----------------------------------------------------------------------------
+-- 7. Monthly follower rewards
+-- ----------------------------------------------------------------------------
+create table if not exists public.follower_rewards (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references public.profiles (id) on delete cascade,
+  month date not null,
+  total_followers integer not null default 0,
+  active_followers integer not null default 0,
+  ratio numeric(6,4) not null default 0,
+  reward numeric(18,2) not null default 0,
+  status text not null default 'pending' check (status in ('pending','available','paid','zero')),
+  release_at timestamptz not null default (now() + interval '3 days'),
+  created_at timestamptz not null default now(),
+  unique (user_id, month),
+  constraint follower_rewards_month_start check (date_trunc('month', month) = month::timestamp)
+);
+
+grant select on public.follower_rewards to authenticated;
+grant all on public.follower_rewards to service_role;
+alter table public.follower_rewards enable row level security;
+
+do $$
+begin
+  if not exists (
+    select 1 from pg_policies
+    where schemaname = 'public' and tablename = 'follower_rewards' and policyname = 'own follower rewards'
+  ) then
+    create policy "own follower rewards" on public.follower_rewards for select to authenticated
+      using (user_id = auth.uid() or public.is_platform_admin());
+  end if;
+end $$;
+
+create or replace function public.settle_follower_rewards(_month date default date_trunc('month', current_date - interval '1 month')::date)
+returns jsonb language plpgsql security definer set search_path = public as $$
+declare
+  _start date := date_trunc('month', _month)::date;
+  _end date := (date_trunc('month', _month) + interval '1 month')::date;
+  _row record; _reward numeric; _ratio numeric; _paid integer := 0;
+begin
+  for _row in
+    select p.id,
+           count(f.follower_id) as total,
+           count(f.follower_id) filter (
+             where fp.last_active_at >= _start and fp.last_active_at < _end
+           ) as active
+      from public.profiles p
+      left join public.user_follows f on f.following_id = p.id
+      left join public.profiles fp on fp.id = f.follower_id
+     group by p.id
+    having count(f.follower_id) > 0
+  loop
+    continue when exists (
+      select 1 from public.follower_rewards where user_id = _row.id and month = _start
+    );
+
+    _ratio := case when _row.total > 0 then round(_row.active::numeric / _row.total, 4) else 0 end;
+    _reward := case when _ratio >= 0.5 then floor(_row.total * 0.05) else 0 end;
+
+    update public.profiles set active_followers = _row.active where id = _row.id;
+
+    insert into public.follower_rewards
+      (user_id, month, total_followers, active_followers, ratio, reward, status, release_at)
+    values (_row.id, _start, _row.total, _row.active, _ratio, _reward,
+            case when _reward > 0 then 'pending' else 'zero' end, now() + interval '3 days');
+
+    if _reward > 0 then
+      perform public.ledger_apply(_row.id, 'pending', _reward, 'follower_reward',
+        'follower-reward:' || _row.id || ':' || _start,
+        'Monthly follower reward for ' || to_char(_start, 'Mon YYYY'), _start::text);
+      _paid := _paid + 1;
+    end if;
+  end loop;
+
+  return jsonb_build_object('month', _start, 'paid', _paid);
+end $$;
+revoke all on function public.settle_follower_rewards(date) from public;
+
+-- ----------------------------------------------------------------------------
+-- 8. Group monetization: visits, qualification, earnings
+-- ----------------------------------------------------------------------------
+
+-- Part 4 of the specification adds Football groups alongside street/LGA/state.
+-- Widen the type check without touching existing rows.
+alter table public.groups drop constraint if exists groups_type_check;
+alter table public.groups add constraint groups_type_check
+  check (type in ('street', 'lga', 'state', 'football'));
+
+alter table public.groups add column if not exists group_monetized boolean not null default false;
+alter table public.groups add column if not exists monetized_at timestamptz;
+alter table public.groups add column if not exists total_visits integer not null default 0;
+alter table public.groups add column if not exists visits_this_month integer not null default 0;
+alter table public.groups add column if not exists verified_business_count integer not null default 0;
+alter table public.groups add column if not exists monetization_fee_paid boolean not null default false;
+alter table public.groups add column if not exists group_type text;
+
+create index if not exists groups_monetized_idx on public.groups (group_monetized) where group_monetized;
+
+/*
+ * Football groups are based on a club, not a place, so two of them may share a
+ * state. The one-per-place rule is kept for the three place types.
+ */
+drop index if exists public.groups_one_per_place;
+create unique index if not exists groups_one_per_place
+  on public.groups (
+    (type),
+    (case when type = 'football' then lower(name) else '' end),
+    (lower(state_name)), (lower(lga_name)), (lower(street_name))
+  )
+  where status <> 'rejected';
+
+/* Extend the existing group guard so a football group can be created. */
+create or replace function public.groups_before_write()
+returns trigger language plpgsql security definer set search_path = public as $$
+declare
+  _community uuid;
+  _area text;
+  _kind text;
+begin
+  new.type := lower(btrim(new.type));
+  new.state_name := btrim(new.state_name);
+  new.lga_name := regexp_replace(btrim(coalesce(new.lga_name, '')), '\s+', ' ', 'g');
+  new.street_name := regexp_replace(btrim(coalesce(new.street_name, '')), '\s+', ' ', 'g');
+  new.description := btrim(coalesce(new.description, ''));
+
+  if new.type = 'football' then
+    if char_length(new.name) < 2 then raise exception 'Enter the group name'; end if;
+    if char_length(new.state_name) > 0
+       and not exists (select 1 from public.states where name = new.state_name) then
+      raise exception 'Choose a state from the official list';
+    end if;
+    new.lga_name := '';
+    new.street_name := '';
+    new.name := btrim(new.name);
+    _area := coalesce(nullif(new.state_name, ''), 'Nigeria');
+    /* communities.kind only accepts place kinds; a club group is carried as 'area'. */
+    _kind := 'area';
+  else
+    if not exists (select 1 from public.states where name = new.state_name) then
+      raise exception 'Choose a state from the official list';
+    end if;
+
+    if new.type = 'state' then
+      new.lga_name := '';
+      new.street_name := '';
+      new.name := case when new.state_name = 'FCT - Abuja' then new.state_name
+                       else new.state_name || ' State' end;
+      _area := new.state_name;
+      _kind := 'area';
+    elsif new.type = 'lga' then
+      if not exists (
+        select 1 from public.lgas
+        where name = new.lga_name and state_name = new.state_name
+      ) then
+        raise exception 'Choose an LGA from the official list';
+      end if;
+      new.street_name := '';
+      new.name := new.lga_name || ' LGA';
+      _area := new.lga_name || ', ' || new.state_name;
+      _kind := 'area';
+    elsif new.type = 'street' then
+      if char_length(new.street_name) < 2 then
+        raise exception 'Enter the street name';
+      end if;
+      if not exists (
+        select 1 from public.lgas
+        where name = new.lga_name and state_name = new.state_name
+      ) then
+        raise exception 'Choose an LGA from the official list';
+      end if;
+      new.name := new.street_name;
+      _area := new.lga_name || ', ' || new.state_name;
+      _kind := 'street';
+    else
+      raise exception 'Group type must be street, lga, state or football';
+    end if;
+  end if;
+
+  if tg_op = 'UPDATE' and new.status is distinct from old.status then
+    new.reviewed_at := now();
+    new.reviewed_by := auth.uid();
+  end if;
+
+  if new.status = 'approved' and new.community_id is null then
+    select id into _community
+    from public.communities
+    where lower(name) = lower(new.name)
+    order by created_at
+    limit 1;
+
+    if _community is null then
+      /* communities.created_by is NOT NULL in install_full_backend.sql. */
+      insert into public.communities (name, kind, area, status, created_by)
+      values (new.name, _kind, _area, 'verified', new.created_by)
+      returning id into _community;
+    end if;
+
+    new.community_id := _community;
+  end if;
+
+  return new;
+end $$;
+
+-- Keep verified_business_count honest.
+create or replace function public.recount_group_businesses()
+returns trigger language plpgsql security definer set search_path = public as $$
+declare _group uuid;
+begin
+  if tg_op = 'DELETE' then _group := old.group_id; else _group := new.group_id; end if;
+  if _group is null then return null; end if;
+  update public.groups g
+     set verified_business_count = (
+       select count(*) from public.businesses b
+        where b.group_id = _group and b.verification_status = 'verified'
+     )
+   where g.id = _group;
+  return null;
+end $$;
+
+do $$
+begin
+  if not exists (
+    select 1 from information_schema.columns
+    where table_schema = 'public' and table_name = 'businesses' and column_name = 'group_id'
+  ) then
+    alter table public.businesses
+      add column group_id uuid references public.groups (id) on delete set null;
+    create index businesses_group_idx on public.businesses (group_id);
+  end if;
+end $$;
+
+drop trigger if exists businesses_recount_group on public.businesses;
+create trigger businesses_recount_group
+  after insert or update or delete on public.businesses
+  for each row execute function public.recount_group_businesses();
+
+update public.groups g
+   set verified_business_count = (
+     select count(*) from public.businesses b
+      where b.group_id = g.id and b.verification_status = 'verified'
+   );
+
+create table if not exists public.group_visits (
+  id uuid primary key default gen_random_uuid(),
+  group_id uuid not null references public.groups (id) on delete cascade,
+  user_id uuid not null references public.profiles (id) on delete cascade,
+  visit_day date not null default current_date,

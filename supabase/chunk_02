@@ -1,0 +1,1000 @@
+  community_id uuid not null references public.communities(id) on delete cascade,
+  author_id uuid not null default auth.uid() references public.profiles(id) on delete cascade,
+  category text not null check (category in ('job','apprenticeship','scholarship','skill','service','volunteer','request')),
+  title text not null check (char_length(btrim(title)) between 3 and 120),
+  body text not null check (char_length(btrim(body)) between 5 and 2000),
+  location_label text not null default '' check (char_length(location_label) <= 160),
+  contact_note text not null default '' check (char_length(contact_note) <= 200),
+  status text not null default 'open' check (status in ('open','closed')),
+  closes_at timestamptz,
+  created_at timestamptz not null default now()
+);
+create index opportunity_posts_community on public.opportunity_posts (community_id, created_at desc);
+grant select, insert, update, delete on public.opportunity_posts to authenticated;
+grant all on public.opportunity_posts to service_role;
+alter table public.opportunity_posts enable row level security;
+
+create policy "members and followers read opportunities" on public.opportunity_posts
+  for select to authenticated using (
+    public.is_member(community_id)
+    or public.is_mod()
+    or exists (
+      select 1 from public.community_follows f
+      where f.user_id = auth.uid() and f.community_id = opportunity_posts.community_id
+    )
+  );
+create policy "members add opportunities" on public.opportunity_posts
+  for insert to authenticated with check (author_id = auth.uid() and public.is_member(community_id));
+create policy "authors edit opportunities" on public.opportunity_posts
+  for update to authenticated
+  using (author_id = auth.uid() or public.is_mod())
+  with check (author_id = auth.uid() or public.is_mod());
+create policy "authors and moderators delete opportunities" on public.opportunity_posts
+  for delete to authenticated using (author_id = auth.uid() or public.is_mod());
+
+/* ------------------------------------------------------------------ */
+/* 11. Open community updates, realtime and residency checks          */
+/* ------------------------------------------------------------------ */
+/* ------------------------------------------------------------------ */
+/* 1. Every member can share information; moderators stay official     */
+/* ------------------------------------------------------------------ */
+drop policy if exists "moderators publish notices" on public.community_notices;
+create policy "members publish community updates" on public.community_notices
+  for insert to authenticated with check (
+    author_id = auth.uid()
+    and (public.is_mod() or (not official and public.is_member(community_id)))
+  );
+
+-- A neighbour can take back their own information, but cannot rewrite it after
+-- posting and cannot touch an official moderator notice.
+drop policy if exists "authors retract their updates" on public.community_notices;
+create policy "authors retract their updates" on public.community_notices
+  for update to authenticated
+  using (author_id = auth.uid() and not official)
+  with check (author_id = auth.uid() and not official);
+
+create or replace function public.guard_notice_edit() returns trigger
+language plpgsql security definer set search_path = public as $$
+begin
+  if not public.is_mod() then
+    new.community_id := old.community_id;
+    new.author_id := old.author_id;
+    new.kind := old.kind;
+    new.severity := old.severity;
+    new.title := old.title;
+    new.body := old.body;
+    new.official := old.official;
+    new.expires_at := old.expires_at;
+    new.created_at := old.created_at;
+  end if;
+  return new;
+end $$;
+drop trigger if exists community_notices_guard on public.community_notices;
+create trigger community_notices_guard before update on public.community_notices
+  for each row execute function public.guard_notice_edit();
+
+/* ------------------------------------------------------------------ */
+/* 2. Realtime: new desk items reach every open phone                  */
+/* ------------------------------------------------------------------ */
+do $$
+declare _table text;
+begin
+  if exists (select 1 from pg_publication where pubname = 'supabase_realtime') then
+    foreach _table in array array[
+      'posts', 'community_notices', 'community_polls',
+      'poll_options', 'poll_votes', 'opportunity_posts'
+    ] loop
+      if not exists (
+        select 1 from pg_publication_tables
+        where pubname = 'supabase_realtime'
+          and schemaname = 'public'
+          and tablename = _table
+      ) then
+        execute format('alter publication supabase_realtime add table public.%I', _table);
+      end if;
+    end loop;
+  end if;
+end $$;
+
+/* ------------------------------------------------------------------ */
+/* 3. Residency: three days of location, or another reviewed method    */
+/* ------------------------------------------------------------------ */
+alter table public.communities
+  add column if not exists latitude double precision,
+  add column if not exists longitude double precision,
+  add column if not exists radius_m integer not null default 1500;
+
+do $$
+begin
+  if not exists (select 1 from pg_constraint where conname = 'communities_radius_valid') then
+    alter table public.communities
+      add constraint communities_radius_valid check (radius_m between 100 and 50000);
+  end if;
+end $$;
+
+create table if not exists public.residency_checks (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null default auth.uid() references public.profiles(id) on delete cascade,
+  community_id uuid not null references public.communities(id) on delete cascade,
+  method text not null default 'location' check (method in ('location','document','neighbour','moderator')),
+  status text not null default 'collecting' check (status in ('collecting','ready','confirmed','rejected','cancelled')),
+  reference text not null default ('RES-' || upper(substr(replace(gen_random_uuid()::text, '-', ''), 1, 8))),
+  centre_lat double precision,
+  centre_lng double precision,
+  radius_m integer not null default 1500,
+  days_confirmed integer not null default 0,
+  started_at timestamptz not null default now(),
+  confirm_after timestamptz not null default now() + interval '3 days',
+  confirmed_at timestamptz,
+  note text not null default '',
+  created_at timestamptz not null default now()
+);
+create index if not exists residency_checks_user on public.residency_checks (user_id, created_at desc);
+create unique index if not exists residency_checks_one_open
+  on public.residency_checks (user_id, community_id)
+  where status in ('collecting','ready');
+grant select on public.residency_checks to authenticated;
+grant all on public.residency_checks to service_role;
+alter table public.residency_checks enable row level security;
+
+create policy "own or moderated residency checks" on public.residency_checks
+  for select to authenticated using (user_id = auth.uid() or public.is_mod());
+
+create table if not exists public.residency_pings (
+  id uuid primary key default gen_random_uuid(),
+  check_id uuid not null references public.residency_checks(id) on delete cascade,
+  user_id uuid not null default auth.uid() references public.profiles(id) on delete cascade,
+  latitude double precision not null check (latitude between -90 and 90),
+  longitude double precision not null check (longitude between -180 and 180),
+  accuracy_m double precision,
+  ping_day date not null default ((now() at time zone 'utc')::date),
+  created_at timestamptz not null default now(),
+  unique (check_id, ping_day)
+);
+create index if not exists residency_pings_check on public.residency_pings (check_id, ping_day desc);
+grant select on public.residency_pings to authenticated;
+grant all on public.residency_pings to service_role;
+alter table public.residency_pings enable row level security;
+
+create policy "own or moderated residency pings" on public.residency_pings
+  for select to authenticated using (user_id = auth.uid() or public.is_mod());
+
+-- Distance in metres on a sphere. Works for every country without a map key.
+create or replace function public.distance_metres(
+  _lat1 double precision, _lng1 double precision,
+  _lat2 double precision, _lng2 double precision
+) returns double precision language sql immutable as $$
+  select 6371000 * 2 * asin(least(1, sqrt(
+    power(sin(radians((_lat2 - _lat1) / 2)), 2)
+    + cos(radians(_lat1)) * cos(radians(_lat2)) * power(sin(radians((_lng2 - _lng1) / 2)), 2)
+  )));
+$$;
+
+-- The profile guard must let the database (and only the database) set the flag.
+create or replace function public.guard_profile_flags() returns trigger
+language plpgsql security definer set search_path = public as $$
+begin
+  if not public.is_mod() then
+    new.phone_verified := old.phone_verified;
+    if current_setting('my_street.residency_confirm', true) is distinct from 'on' then
+      new.address_verified := old.address_verified;
+    end if;
+    new.identity_verified := old.identity_verified;
+    if current_setting('my_street.username_change', true) is distinct from 'on' then
+      new.username := old.username;
+      new.username_changed_at := old.username_changed_at;
+    end if;
+  end if;
+  return new;
+end $$;
+
+create or replace function public.start_residency_check(
+  _community uuid,
+  _lat double precision,
+  _lng double precision,
+  _accuracy double precision default null
+) returns uuid language plpgsql security definer set search_path = public as $$
+declare
+  _claim uuid;
+  _centre_lat double precision;
+  _centre_lng double precision;
+  _radius integer := 1500;
+begin
+  if auth.uid() is null then raise exception 'Sign in to start a residency check'; end if;
+  if not public.is_member(_community) then
+    raise exception 'Join this community before checking residency';
+  end if;
+  if _lat is null or _lng is null or _lat not between -90 and 90 or _lng not between -180 and 180 then
+    raise exception 'A valid location is needed for the location check';
+  end if;
+  if exists (
+    select 1 from public.residency_checks
+    where user_id = auth.uid() and community_id = _community
+      and status in ('collecting','ready')
+  ) then
+    raise exception 'A residency check is already running for this street';
+  end if;
+
+  select latitude, longitude, coalesce(radius_m, 1500)
+    into _centre_lat, _centre_lng, _radius
+    from public.communities where id = _community;
+  if _centre_lat is null or _centre_lng is null then
+    _centre_lat := _lat;
+    _centre_lng := _lng;
+  end if;
+
+  insert into public.residency_checks (user_id, community_id, centre_lat, centre_lng, radius_m)
+  values (auth.uid(), _community, _centre_lat, _centre_lng, _radius)
+  returning id into _claim;
+
+  perform public.record_residency_ping(_claim, _lat, _lng, _accuracy);
+  return _claim;
+end $$;
+
+create or replace function public.record_residency_ping(
+  _check uuid,
+  _lat double precision,
+  _lng double precision,
+  _accuracy double precision default null
+) returns integer language plpgsql security definer set search_path = public as $$
+declare
+  _claim public.residency_checks;
+  _days integer;
+begin
+  select * into _claim from public.residency_checks
+    where id = _check and user_id = auth.uid() for update;
+  if _claim.id is null then raise exception 'This residency check is not yours'; end if;
+  if _claim.status in ('confirmed','cancelled','rejected') then
+    raise exception 'This residency check is closed';
+  end if;
+  if _lat is null or _lng is null or _lat not between -90 and 90 or _lng not between -180 and 180 then
+    raise exception 'A valid location is needed for the check';
+  end if;
+  if public.distance_metres(_claim.centre_lat, _claim.centre_lng, _lat, _lng)
+      > coalesce(_claim.radius_m, 1500) then
+    raise exception 'This location is too far from the street centre to count';
+  end if;
+
+  insert into public.residency_pings (check_id, user_id, latitude, longitude, accuracy_m)
+  values (_claim.id, auth.uid(), _lat, _lng, _accuracy)
+  on conflict (check_id, ping_day) do nothing;
+
+  select count(*) into _days from public.residency_pings where check_id = _claim.id;
+
+  update public.residency_checks
+    set days_confirmed = _days,
+        status = case
+          when _days >= 3 and now() >= confirm_after then 'ready'
+          else 'collecting'
+        end
+    where id = _claim.id;
+
+  return _days;
+end $$;
+
+create or replace function public.confirm_residency(_check uuid)
+returns boolean language plpgsql security definer set search_path = public as $$
+declare _claim public.residency_checks;
+begin
+  select * into _claim from public.residency_checks
+    where id = _check and user_id = auth.uid() for update;
+  if _claim.id is null then raise exception 'This residency check is not yours'; end if;
+  if _claim.status = 'confirmed' then return true; end if;
+  if _claim.status in ('cancelled','rejected') then
+    raise exception 'This residency check is closed';
+  end if;
+  if _claim.days_confirmed < 3 or now() < _claim.confirm_after then
+    raise exception 'Residency needs three different days of location checks';
+  end if;
+
+  update public.residency_checks
+    set status = 'confirmed', confirmed_at = now()
+    where id = _claim.id;
+
+  perform set_config('my_street.residency_confirm', 'on', true);
+  update public.profiles set address_verified = true where id = auth.uid();
+
+  insert into public.verification_requests (user_id, kind, reference, status, review_note, reviewed_at)
+  values (
+    auth.uid(),
+    'address',
+    left('Location residency ' || _claim.reference, 200),
+    'approved',
+    'Confirmed automatically by three days of location checks inside the community',
+    now()
+  );
+
+  return true;
+end $$;
+
+create or replace function public.cancel_residency_check(_check uuid)
+returns boolean language plpgsql security definer set search_path = public as $$
+begin
+  update public.residency_checks
+    set status = 'cancelled'
+    where id = _check and user_id = auth.uid()
+      and status in ('collecting','ready');
+  if not found then raise exception 'No open residency check to cancel'; end if;
+  return true;
+end $$;
+
+-- Other methods: a neighbour attestation or a moderator visit is reviewed by a
+-- person instead of the clock. The request lands in the existing moderation queue.
+create or replace function public.request_residency_review(
+  _community uuid,
+  _method text,
+  _note text default ''
+) returns uuid language plpgsql security definer set search_path = public as $$
+declare _id uuid;
+begin
+  if auth.uid() is null then raise exception 'Sign in to request residency review'; end if;
+  if not public.is_member(_community) then
+    raise exception 'Join this community before requesting residency review';
+  end if;
+  if _method not in ('neighbour','moderator') then
+    raise exception 'Choose a supported review method';
+  end if;
+  insert into public.verification_requests (user_id, kind, reference, status)
+  values (
+    auth.uid(),
+    'address',
+    left(
+      case when _method = 'neighbour' then 'Neighbour attestation' else 'Moderator visit' end
+      || coalesce(nullif(': ' || btrim(_note), ''), ''),
+      200
+    ),
+    'pending'
+  )
+  returning id into _id;
+  return _id;
+end $$;
+
+revoke all on function public.start_residency_check(uuid, double precision, double precision, double precision) from public;
+revoke all on function public.record_residency_ping(uuid, double precision, double precision, double precision) from public;
+revoke all on function public.confirm_residency(uuid) from public;
+revoke all on function public.cancel_residency_check(uuid) from public;
+revoke all on function public.request_residency_review(uuid, text, text) from public;
+grant execute on function public.start_residency_check(uuid, double precision, double precision, double precision) to authenticated;
+grant execute on function public.record_residency_ping(uuid, double precision, double precision, double precision) to authenticated;
+grant execute on function public.confirm_residency(uuid) to authenticated;
+grant execute on function public.cancel_residency_check(uuid) to authenticated;
+grant execute on function public.request_residency_review(uuid, text, text) to authenticated;
+
+/* ------------------------------------------------------------------ */
+/* 12. Cloudflare R2 media gateway                                     */
+/* ------------------------------------------------------------------ */
+-- The browser uploads private media through a Cloudflare Worker that stores
+-- bytes in R2. The Worker never decides access on its own: it asks these
+-- functions, which mirror the storage.objects policies exactly, using the
+-- caller's Supabase JWT. Supabase Storage stays the fallback upload path.
+
+create table if not exists public.media_objects (
+  bucket text not null,
+  path text not null,
+  owner_id uuid not null default auth.uid() references public.profiles(id) on delete cascade,
+  bytes bigint,
+  created_at timestamptz not null default now(),
+  primary key (bucket, path),
+  constraint media_objects_bucket_valid check (
+    bucket in ('post-media','chat-media','business-media','verification','place-photos')
+  ),
+  constraint media_objects_path_valid check (
+    char_length(path) between 3 and 512 and path not like '%..%'
+  )
+);
+create index if not exists media_objects_owner on public.media_objects (owner_id, created_at desc);
+
+grant select on public.media_objects to authenticated;
+grant all on public.media_objects to service_role;
+alter table public.media_objects enable row level security;
+
+drop policy if exists "own media objects" on public.media_objects;
+create policy "own media objects" on public.media_objects
+  for select to authenticated using (owner_id = auth.uid() or public.is_mod());
+
+/* A path is <scope>/<file>, where the first segment is the community, the
+   conversation, the business or the uploader, exactly as Storage expects. */
+create or replace function public.media_path_valid(_path text)
+returns boolean language sql immutable as $$
+  select _path is not null
+    and char_length(_path) between 3 and 512
+    and _path not like '%..%'
+    and _path ~ '^[A-Za-z0-9_][A-Za-z0-9_./-]*$'
+    and strpos(_path, '//') = 0;
+$$;
+
+create or replace function public.storage_can_read(_bucket text, _path text)
+returns boolean language plpgsql stable security definer set search_path = public as $$
+declare _scope text;
+begin
+  if auth.uid() is null or not public.media_path_valid(_path) then return false; end if;
+  _scope := split_part(_path, '/', 1);
+  if _bucket = 'post-media' or _bucket = 'place-photos' then
+    return public.is_member(_scope::uuid);
+  elsif _bucket = 'chat-media' then
+    return public.is_conversation_member(_scope::uuid);
+  elsif _bucket = 'business-media' then
+    return public.is_business_owner(_scope::uuid) or exists (
+      select 1 from public.businesses b
+      where b.id::text = _scope and b.is_listed and b.verification_status = 'verified'
+    );
+  elsif _bucket = 'verification' then
+    return _scope::uuid = auth.uid() or public.is_mod();
+  end if;
+  return false;
+exception when others then
+  return false;
+end $$;
+
+create or replace function public.storage_can_write(_bucket text, _path text)
+returns boolean language plpgsql stable security definer set search_path = public as $$
+declare _scope text;
+begin
+  if auth.uid() is null or not public.media_path_valid(_path) then return false; end if;
+  _scope := split_part(_path, '/', 1);
+  if _bucket = 'post-media' or _bucket = 'place-photos' then
+    return public.is_member(_scope::uuid);
+  elsif _bucket = 'chat-media' then
+    return public.can_send_message(_scope::uuid);
+  elsif _bucket = 'business-media' then
+    return public.is_business_owner(_scope::uuid);
+  elsif _bucket = 'verification' then
+    return _scope::uuid = auth.uid();
+  end if;
+  return false;
+exception when others then
+  return false;
+end $$;
+
+-- Deleting is narrower than reading: a moderator, the original uploader, or
+-- the author of the post, message or product that points at the file.
+create or replace function public.storage_can_delete(_bucket text, _path text)
+returns boolean language plpgsql stable security definer set search_path = public as $$
+begin
+  if auth.uid() is null or not public.media_path_valid(_path) then return false; end if;
+  if public.is_mod() then return true; end if;
+  if exists (
+    select 1 from public.media_objects
+    where bucket = _bucket and path = _path and owner_id = auth.uid()
+  ) then return true; end if;
+  if exists (
+    select 1 from public.posts p where p.media_path = _path and p.author_id = auth.uid()
+  ) then return true; end if;
+  if exists (
+    select 1 from public.messages m where m.attachment_path = _path and m.sender_id = auth.uid()
+  ) then return true; end if;
+  if exists (
+    select 1 from public.business_products bp
+    where bp.image_path = _path and public.is_business_owner(bp.business_id)
+  ) then return true; end if;
+  return false;
+exception when others then
+  return false;
+end $$;
+
+/* Called by the Worker after a successful upload, so the database remembers
+   who owns the R2 object. The write check runs again here, never trusting the
+   Worker's own decision. */
+create or replace function public.claim_media_object(
+  _bucket text, _path text, _bytes bigint default null
+) returns boolean language plpgsql security definer set search_path = public as $$
+begin
+  if not public.storage_can_write(_bucket, _path) then
+    raise exception 'This file cannot be uploaded here';
+  end if;
+  insert into public.media_objects (bucket, path, owner_id, bytes)
+  values (_bucket, _path, auth.uid(), _bytes)
+  on conflict (bucket, path) do nothing;
+  return true;
+end $$;
+
+revoke all on function public.media_path_valid(text) from public;
+revoke all on function public.storage_can_read(text, text) from public;
+revoke all on function public.storage_can_write(text, text) from public;
+revoke all on function public.storage_can_delete(text, text) from public;
+revoke all on function public.claim_media_object(text, text, bigint) from public;
+grant execute on function public.storage_can_read(text, text) to authenticated;
+grant execute on function public.storage_can_write(text, text) to authenticated;
+grant execute on function public.storage_can_delete(text, text) to authenticated;
+grant execute on function public.claim_media_object(text, text, bigint) to authenticated;
+
+/* ------------------------------------------------------------------ */
+/* 13. Super Admin Control Centre (see migrations/20261205000000)      */
+/* ------------------------------------------------------------------ */
+
+-- ==================================================================
+-- MY STREET — SUPER ADMIN CONTROL CENTRE
+--
+-- This module adds administrative roles, enforcement, verification,
+-- street and group administration, settings and an append-only audit
+-- trail. Every rule is enforced by PostgreSQL and Row Level Security;
+-- the /admin route only renders what these functions return.
+--
+-- Roles live in public.admin_roles (not the legacy app_role enum) so a
+-- street administrator can be scoped to one community and a platform
+-- administrator can hold an explicit permission list.
+--
+-- The platform owner is provisioned by public.provision_platform_owner(),
+-- which is executable by service_role only. No browser form can create a
+-- Super Admin.
+-- ==================================================================
+
+/* ------------------------------------------------------------------ */
+/* 13.1 Columns the control centre manages                            */
+/* ------------------------------------------------------------------ */
+
+alter table public.communities add column if not exists description text not null default '';
+alter table public.communities add column if not exists rules text not null default '';
+alter table public.communities add column if not exists archived_at timestamptz;
+alter table public.communities add column if not exists archived_reason text not null default '';
+
+alter table public.posts add column if not exists comments_locked boolean not null default false;
+alter table public.posts add column if not exists pinned_at timestamptz;
+
+alter table public.comments add column if not exists hidden boolean not null default false;
+alter table public.comments add column if not exists hidden_reason text not null default '';
+
+alter table public.conversations add column if not exists suspended_at timestamptz;
+alter table public.conversations add column if not exists suspended_reason text not null default '';
+alter table public.conversations add column if not exists official boolean not null default false;
+
+alter table public.businesses add column if not exists suspended_at timestamptz;
+alter table public.businesses add column if not exists suspended_reason text not null default '';
+
+alter table public.community_places add column if not exists review_status text not null default 'published';
+alter table public.community_places add column if not exists reviewed_by uuid;
+alter table public.community_places add column if not exists reviewed_at timestamptz;
+alter table public.community_places add column if not exists archived_at timestamptz;
+
+alter table public.verification_requests add column if not exists method text not null default 'document';
+
+alter table public.reports add column if not exists status text not null default 'open';
+alter table public.reports add column if not exists handled_by uuid;
+alter table public.reports add column if not exists handled_at timestamptz;
+
+alter table public.message_reports add column if not exists status text not null default 'open';
+alter table public.message_reports add column if not exists handled_by uuid;
+alter table public.message_reports add column if not exists handled_at timestamptz;
+
+do $$
+begin
+  if not exists (select 1 from pg_constraint where conname = 'community_places_review_status_valid') then
+    alter table public.community_places add constraint community_places_review_status_valid
+      check (review_status in ('published','pending','rejected'));
+  end if;
+  if not exists (select 1 from pg_constraint where conname = 'reports_status_valid') then
+    alter table public.reports add constraint reports_status_valid
+      check (status in ('open','dismissed','actioned'));
+  end if;
+  if not exists (select 1 from pg_constraint where conname = 'message_reports_status_valid') then
+    alter table public.message_reports add constraint message_reports_status_valid
+      check (status in ('open','dismissed','actioned'));
+  end if;
+  if not exists (select 1 from pg_constraint where conname = 'verification_method_valid') then
+    alter table public.verification_requests add constraint verification_method_valid
+      check (method in ('document','neighbour','street_admin','in_person','landlord','location','owner_exception'));
+  end if;
+end $$;
+
+alter table public.verification_requests drop constraint if exists verification_status_valid;
+alter table public.verification_requests add constraint verification_status_valid
+  check (status in ('pending','info_requested','approved','rejected','revoked'));
+
+/* ------------------------------------------------------------------ */
+/* 13.2 Administrative roles                                          */
+/* ------------------------------------------------------------------ */
+
+create table if not exists public.admin_roles (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references public.profiles(id) on delete cascade,
+  role text not null,
+  community_id uuid references public.communities(id) on delete cascade,
+  permissions text[] not null default '{}',
+  granted_by uuid,
+  granted_at timestamptz not null default now(),
+  revoked_at timestamptz,
+  revoked_by uuid,
+  note text not null default '',
+  constraint admin_roles_role_valid check (role in ('super_admin','platform_admin','moderator','verification_reviewer','street_admin')),
+  constraint admin_roles_scope_shape check ((role = 'street_admin') = (community_id is not null)),
+  constraint admin_roles_note_length check (char_length(note) <= 300)
+);
+create unique index if not exists admin_roles_one_active
+  on public.admin_roles (user_id, role, coalesce(community_id, '00000000-0000-0000-0000-000000000000'::uuid))
+  where revoked_at is null;
+create index if not exists admin_roles_user on public.admin_roles (user_id) where revoked_at is null;
+
+grant select on public.admin_roles to authenticated;
+grant all on public.admin_roles to service_role;
+alter table public.admin_roles enable row level security;
+drop policy if exists "read own administrative roles" on public.admin_roles;
+create policy "read own administrative roles" on public.admin_roles
+  for select to authenticated using (user_id = auth.uid());
+
+create table if not exists public.platform_owner (
+  singleton boolean primary key default true,
+  user_id uuid not null references public.profiles(id) on delete cascade,
+  provisioned_at timestamptz not null default now(),
+  note text not null default '',
+  constraint platform_owner_singleton check (singleton)
+);
+grant all on public.platform_owner to service_role;
+alter table public.platform_owner enable row level security;
+
+/* Only the server-side provisioning function may write these rows. */
+create or replace function public.guard_owner_provisioning() returns trigger
+language plpgsql security definer set search_path = public as $$
+begin
+  if tg_table_name = 'platform_owner' then
+    if current_setting('my_street.owner_provision', true) is distinct from 'on' then
+      raise exception 'The platform owner is provisioned by the server, not from the app';
+    end if;
+  elsif coalesce(to_jsonb(new)->>'role', '') = 'super_admin'
+        and current_setting('my_street.owner_provision', true) is distinct from 'on' then
+    raise exception 'Super Admin is provisioned by the platform owner, not granted from the app';
+  end if;
+  return new;
+end $$;
+drop trigger if exists admin_roles_guard on public.admin_roles;
+create trigger admin_roles_guard before insert or update on public.admin_roles
+  for each row execute function public.guard_owner_provisioning();
+drop trigger if exists platform_owner_guard on public.platform_owner;
+create trigger platform_owner_guard before insert or update on public.platform_owner
+  for each row execute function public.guard_owner_provisioning();
+
+/* ------------------------------------------------------------------ */
+/* 13.4 Role checks                                                   */
+/* ------------------------------------------------------------------ */
+
+create or replace function public.admin_permissions_of(_user uuid default auth.uid())
+returns text[] language sql stable security definer set search_path = public as $$
+  select coalesce(array_agg(distinct perm), '{}'::text[])
+  from (
+    select unnest(
+      case r.role
+        when 'super_admin' then array['overview','users','content','streets','chat','publish','verification','businesses','map','reports','settings','roles','audit','private_messages']
+        when 'platform_admin' then coalesce(r.permissions, '{}'::text[])
+        when 'moderator' then array['overview','content','chat','reports','audit']
+        when 'verification_reviewer' then array['overview','verification','businesses','map','audit']
+        when 'street_admin' then array['overview','content','streets','reports','audit']
+        else array[]::text[]
+      end
+    ) as perm
+    from public.admin_roles r
+    where r.user_id = _user and r.revoked_at is null
+  ) s;
+$$;
+revoke all on function public.admin_permissions_of(uuid) from public;
+grant execute on function public.admin_permissions_of(uuid) to authenticated;
+
+create or replace function public.admin_can(_permission text)
+returns boolean language sql stable security definer set search_path = public as $$
+  select coalesce(_permission = any(public.admin_permissions_of(auth.uid())), false);
+$$;
+revoke all on function public.admin_can(text) from public;
+grant execute on function public.admin_can(text) to authenticated;
+
+create or replace function public.is_super_admin(_user uuid default auth.uid())
+returns boolean language sql stable security definer set search_path = public as $$
+  select exists (
+    select 1 from public.admin_roles
+    where user_id = _user and role = 'super_admin' and revoked_at is null
+  );
+$$;
+revoke all on function public.is_super_admin(uuid) from public;
+grant execute on function public.is_super_admin(uuid) to authenticated;
+
+/* NULL means every street; a street administrator gets only their streets. */
+create or replace function public.admin_scopes(_user uuid default auth.uid())
+returns uuid[] language sql stable security definer set search_path = public as $$
+  select case
+    when (select count(*) from public.admin_roles r
+          where r.user_id = _user and r.revoked_at is null and r.role <> 'street_admin') > 0 then null
+    else (select coalesce(array_agg(r.community_id), '{}'::uuid[]) from public.admin_roles r
+          where r.user_id = _user and r.revoked_at is null and r.role = 'street_admin')
+  end;
+$$;
+revoke all on function public.admin_scopes(uuid) from public;
+grant execute on function public.admin_scopes(uuid) to authenticated;
+
+create or replace function public.admin_scope_ok(_community uuid)
+returns boolean language sql stable security definer set search_path = public as $$
+  select _community is null
+    or public.admin_scopes() is null
+    or _community = any(public.admin_scopes());
+$$;
+revoke all on function public.admin_scope_ok(uuid) from public;
+grant execute on function public.admin_scope_ok(uuid) to authenticated;
+
+create or replace function public.admin_me()
+returns jsonb language sql stable security definer set search_path = public as $$
+  select jsonb_build_object(
+    'user_id', auth.uid(),
+    'display_name', coalesce((select display_name from public.profiles where id = auth.uid()), ''),
+    'is_owner', public.is_super_admin(auth.uid()),
+    'roles', coalesce((
+      select jsonb_agg(jsonb_build_object(
+        'id', r.id, 'role', r.role, 'community_id', r.community_id,
+        'community_name', c.name, 'permissions', r.permissions))
+      from public.admin_roles r
+      left join public.communities c on c.id = r.community_id
+      where r.user_id = auth.uid() and r.revoked_at is null
+    ), '[]'::jsonb),
+    'permissions', public.admin_permissions_of(auth.uid()),
+    'scopes', to_jsonb(coalesce(public.admin_scopes(), '{}'::uuid[])),
+    'all_streets', public.admin_scopes() is null
+  );
+$$;
+revoke all on function public.admin_me() from public;
+grant execute on function public.admin_me() to authenticated;
+
+create or replace function public.admin_audit_write(
+  _action text, _entity text, _entity_id uuid,
+  _before jsonb default null, _after jsonb default null,
+  _reason text default ''
+) returns uuid language plpgsql security definer set search_path = public as $$
+declare _id uuid;
+begin
+  insert into public.admin_audit (actor_id, action, entity, entity_id, before_state, after_state, reason)
+  values (auth.uid(), _action, _entity, _entity_id, _before, _after, left(coalesce(_reason, ''), 500))
+  returning id into _id;
+  return _id;
+end $$;
+revoke all on function public.admin_audit_write(text,text,uuid,jsonb,jsonb,text) from public;
+
+/* ------------------------------------------------------------------ */
+/* 13.3 Enforcement, notes, audit and archived content                */
+/* ------------------------------------------------------------------ */
+
+create table if not exists public.account_enforcements (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references public.profiles(id) on delete cascade,
+  action text not null,
+  reason text not null,
+  issued_by uuid not null default auth.uid(),
+  starts_at timestamptz not null default now(),
+  expires_at timestamptz,
+  revoked_at timestamptz,
+  revoked_by uuid,
+  revoked_reason text not null default '',
+  appeal_status text not null default 'none',
+  appeal_text text not null default '',
+  appeal_at timestamptz,
+  appeal_decided_by uuid,
+  appeal_decided_at timestamptz,
+  appeal_note text not null default '',
+  created_at timestamptz not null default now(),
+  constraint account_enforcements_action_valid check (action in
+    ('suspend','ban','restrict_posting','restrict_commenting','restrict_messaging','restrict_group_participation')),
+  constraint account_enforcements_appeal_valid check (appeal_status in ('none','open','upheld','overturned')),
+  constraint account_enforcements_reason_length check (char_length(btrim(reason)) between 3 and 500)
+);
+create index if not exists account_enforcements_user on public.account_enforcements (user_id, created_at desc);
+create index if not exists account_enforcements_live on public.account_enforcements (user_id)
+  where revoked_at is null;
+
+grant select on public.account_enforcements to authenticated;
+grant all on public.account_enforcements to service_role;
+alter table public.account_enforcements enable row level security;
+drop policy if exists "read own enforcement or administer" on public.account_enforcements;
+create policy "read own enforcement or administer" on public.account_enforcements
+  for select to authenticated using (user_id = auth.uid() or public.admin_can('users'));
+
+create table if not exists public.admin_notes (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references public.profiles(id) on delete cascade,
+  author_id uuid not null default auth.uid(),
+  body text not null,
+  created_at timestamptz not null default now(),
+  constraint admin_notes_body_length check (char_length(btrim(body)) between 2 and 2000)
+);
+grant select on public.admin_notes to authenticated;
+grant all on public.admin_notes to service_role;
+alter table public.admin_notes enable row level security;
+drop policy if exists "administrators read notes" on public.admin_notes;
+create policy "administrators read notes" on public.admin_notes
+  for select to authenticated using (public.admin_can('users'));
+
+create table if not exists public.admin_audit (
+  id uuid primary key default gen_random_uuid(),
+  actor_id uuid,
+  action text not null,
+  entity text not null,
+  entity_id uuid,
+  before_state jsonb,
+  after_state jsonb,
+  reason text not null default '',
+  request_ref text not null default '',
+  created_at timestamptz not null default now(),
+  constraint admin_audit_action_length check (char_length(action) between 2 and 80)
+);
+create index if not exists admin_audit_created on public.admin_audit (created_at desc);
+grant select on public.admin_audit to authenticated;
+grant all on public.admin_audit to service_role;
+alter table public.admin_audit enable row level security;
+drop policy if exists "administrators read the audit trail" on public.admin_audit;
+create policy "administrators read the audit trail" on public.admin_audit
+  for select to authenticated using (public.admin_can('audit'));
+
+/* The originals of anything a moderator removes stay here, readable only by
+   content administrators. Users' own words are never silently rewritten. */
+create table if not exists public.content_archive (
+  id uuid primary key default gen_random_uuid(),
+  entity text not null,
+  entity_id uuid not null,
+  community_id uuid,
+  author_id uuid,
+  body text not null default '',
+  media_path text,
+  removed_by uuid,
+  reason text not null default '',
+  created_at timestamptz not null default now(),
+  constraint content_archive_entity_valid check (entity in ('post','comment','message','notice'))
+);
+grant select on public.content_archive to authenticated;
+grant all on public.content_archive to service_role;
+alter table public.content_archive enable row level security;
+drop policy if exists "content administrators read the archive" on public.content_archive;
+create policy "content administrators read the archive" on public.content_archive
+  for select to authenticated using (public.admin_can('content'));
+
+create table if not exists public.platform_settings (
+  key text primary key,
+  value jsonb not null,
+  is_public boolean not null default true,
+  updated_by uuid,
+  updated_at timestamptz not null default now()
+);
+grant select on public.platform_settings to authenticated;
+grant all on public.platform_settings to service_role;
+alter table public.platform_settings enable row level security;
+drop policy if exists "read public settings" on public.platform_settings;
+create policy "read public settings" on public.platform_settings
+  for select to authenticated using (is_public or public.admin_can('settings'));
+
+create table if not exists public.platform_announcements (
+  id uuid primary key default gen_random_uuid(),
+  author_id uuid not null default auth.uid(),
+  audience text not null default 'all',
+  community_id uuid references public.communities(id) on delete cascade,
+  kind text not null default 'notice',
+  severity text not null default 'info',
+  title text not null,
+  body text not null,
+  published boolean not null default true,
+  retracted_at timestamptz,
+  expires_at timestamptz,
+  created_at timestamptz not null default now(),
+  constraint platform_announcements_audience_valid check (audience in ('all','street')),
+  constraint platform_announcements_kind_valid check (kind in ('notice','announcement','service','maintenance','safety','policy','verification')),
+  constraint platform_announcements_severity_valid check (severity in ('info','warning','critical')),
+  constraint platform_announcements_shape check ((audience = 'street') = (community_id is not null)),
+  constraint platform_announcements_title_length check (char_length(btrim(title)) between 3 and 120),
+  constraint platform_announcements_body_length check (char_length(btrim(body)) between 3 and 2000)
+);
+grant select on public.platform_announcements to authenticated;
+grant all on public.platform_announcements to service_role;
+alter table public.platform_announcements enable row level security;
+drop policy if exists "read published announcements" on public.platform_announcements;
+create policy "read published announcements" on public.platform_announcements
+  for select to authenticated using (
+    published and retracted_at is null
+    and (expires_at is null or expires_at > now())
+    and (audience = 'all' or public.is_member(community_id))
+  );
+
+create table if not exists public.conversation_access_log (
+  id uuid primary key default gen_random_uuid(),
+  admin_id uuid not null default auth.uid(),
+  conversation_id uuid not null references public.conversations(id) on delete cascade,
+  message_id uuid,
+  reason text not null,
+  created_at timestamptz not null default now(),
+  constraint conversation_access_log_reason_length check (char_length(btrim(reason)) between 10 and 500)
+);
+grant select on public.conversation_access_log to authenticated;
+grant all on public.conversation_access_log to service_role;
+alter table public.conversation_access_log enable row level security;
+drop policy if exists "auditors read conversation access" on public.conversation_access_log;
+create policy "auditors read conversation access" on public.conversation_access_log
+  for select to authenticated using (public.admin_can('audit'));
+
+create table if not exists public.resident_recommendations (
+  id uuid primary key default gen_random_uuid(),
+  subject_id uuid not null references public.profiles(id) on delete cascade,
+  recommender_id uuid not null default auth.uid() references public.profiles(id) on delete cascade,
+  community_id uuid not null references public.communities(id) on delete cascade,
+  statement text not null,
+  status text not null default 'pending',
+  reviewer_id uuid,
+  review_note text not null default '',
+  reviewed_at timestamptz,
+  created_at timestamptz not null default now(),
+  constraint resident_recommendations_distinct check (subject_id <> recommender_id),
+  constraint resident_recommendations_status_valid check (status in ('pending','accepted','rejected')),
+  constraint resident_recommendations_statement_length check (char_length(btrim(statement)) between 20 and 500),
+  unique (subject_id, recommender_id, community_id)
+);
+grant select on public.resident_recommendations to authenticated;
+grant all on public.resident_recommendations to service_role;
+alter table public.resident_recommendations enable row level security;
+drop policy if exists "read recommendations about you" on public.resident_recommendations;
+create policy "read recommendations about you" on public.resident_recommendations
+  for select to authenticated using (
+    subject_id = auth.uid() or recommender_id = auth.uid() or public.admin_can('verification')
+  );
+
+create table if not exists public.street_change_requests (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null default auth.uid() references public.profiles(id) on delete cascade,
+  from_community uuid references public.communities(id) on delete set null,
+  to_community uuid not null references public.communities(id) on delete cascade,
+  reason text not null,
+  status text not null default 'pending',
+  reviewer_id uuid,
+  review_note text not null default '',
+  reviewed_at timestamptz,
+  created_at timestamptz not null default now(),
+  constraint street_change_requests_status_valid check (status in ('pending','approved','rejected')),
+  constraint street_change_requests_reason_length check (char_length(btrim(reason)) between 10 and 500)
+);
+grant select on public.street_change_requests to authenticated;
+grant all on public.street_change_requests to service_role;
+alter table public.street_change_requests enable row level security;
+drop policy if exists "read own street change" on public.street_change_requests;
+create policy "read own street change" on public.street_change_requests
+  for select to authenticated using (user_id = auth.uid() or public.admin_can('verification'));
+
+create table if not exists public.map_contributors (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null default auth.uid() references public.profiles(id) on delete cascade,
+  community_id uuid not null references public.communities(id) on delete cascade,
+  note text not null default '',
+  status text not null default 'pending',
+  reviewer_id uuid,
+  review_note text not null default '',
+  reviewed_at timestamptz,
+  created_at timestamptz not null default now(),
+  constraint map_contributors_status_valid check (status in ('pending','approved','suspended')),
+  unique (user_id, community_id)
+);
+grant select on public.map_contributors to authenticated;
+grant all on public.map_contributors to service_role;
+alter table public.map_contributors enable row level security;
+drop policy if exists "read own map contributor status" on public.map_contributors;
+create policy "read own map contributor status" on public.map_contributors
+  for select to authenticated using (user_id = auth.uid() or public.admin_can('map'));
+
+/* ------------------------------------------------------------------ */
+/* 13.5 Account restrictions                                          */
+/* ------------------------------------------------------------------ */
+
+create or replace function public.account_restricted(_user uuid, _kind text default '')
+returns boolean language sql stable security definer set search_path = public as $$
+  select exists (
+    select 1 from public.account_enforcements e
+    where e.user_id = _user
+      and e.revoked_at is null
+      and (e.expires_at is null or e.expires_at > now())
+      and (
+        e.action in ('ban','suspend')
+        or e.action = case _kind
+             when 'posting' then 'restrict_posting'
+             when 'commenting' then 'restrict_commenting'
+             when 'messaging' then 'restrict_messaging'
+             when 'groups' then 'restrict_group_participation'
+             else ''
+           end
+      )
+  );
+$$;
+revoke all on function public.account_restricted(uuid,text) from public;
+grant execute on function public.account_restricted(uuid,text) to authenticated;
+
+create or replace function public.guard_restricted_activity() returns trigger
+language plpgsql security definer set search_path = public as $$
+declare _kind text := coalesce(tg_argv[0], '');
+begin
+  if auth.uid() is not null and public.account_restricted(auth.uid(), _kind) then
+    raise exception 'This account is restricted from % right now. Open the notice on your profile to appeal.', _kind;
+  end if;

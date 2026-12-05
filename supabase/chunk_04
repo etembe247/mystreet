@@ -1,0 +1,1000 @@
+        false, mc.review_note, mc.created_at, mc.community_id
+      from public.map_contributors mc
+      left join public.profiles p on p.id = mc.user_id
+    )
+    select q.source, q.id, q.kind, q.method, q.status, q.reference,
+      q.user_id, q.user_name, q.username, q.business_id, q.business_name,
+      q.has_document, q.review_note, q.created_at, count(*) over()
+    from queue q
+    where (_scope is null or q.community_id = any(_scope))
+      and (_kind = 'all'
+        or (_kind = 'resident' and q.source = 'request' and q.kind in ('phone','address','identity'))
+        or (_kind = 'business' and (q.source = 'request' and q.kind = 'business' or q.source = 'request' and q.business_id is not null))
+        or (_kind = 'neighbour' and q.source = 'recommendation')
+        or (_kind = 'street_change' and q.source = 'street_change')
+        or (_kind = 'map_contributor' and q.source = 'map_contributor'))
+      and (_status = 'all' or q.status = _status)
+    order by q.created_at
+    limit greatest(1, least(coalesce(_limit, 40), 100))
+    offset greatest(0, coalesce(_offset, 0));
+end $$;
+revoke all on function public.admin_verification_queue(text,text,integer,integer) from public;
+grant execute on function public.admin_verification_queue(text,text,integer,integer) to authenticated;
+
+create or replace function public.admin_decide_verification(
+  _request uuid, _decision text, _note text default '', _method text default null
+) returns void language plpgsql security definer set search_path = public as $$
+declare _row public.verification_requests; _before jsonb;
+begin
+  if not public.admin_can('verification') then raise exception 'Not allowed'; end if;
+  select * into _row from public.verification_requests where id = _request for update;
+  if _row.id is null then raise exception 'Request not found'; end if;
+  if _row.user_id = auth.uid() then raise exception 'You cannot decide your own verification'; end if;
+  if _decision not in ('approve','reject','info','reopen','revoke') then raise exception 'Unknown decision'; end if;
+  if _decision in ('reject','info','revoke') and char_length(btrim(coalesce(_note, ''))) < 5 then
+    raise exception 'Record a reason for this decision';
+  end if;
+  if _decision in ('approve','reject','info') and _row.status not in ('pending','info_requested') then
+    raise exception 'This request is already %', _row.status;
+  end if;
+  _before := to_jsonb(_row);
+  perform set_config('my_street.admin_override', 'on', true);
+
+  if _decision = 'reopen' then
+    update public.verification_requests set status = 'pending', reviewer_id = null,
+      review_note = left(coalesce(_note, ''), 500), reviewed_at = null where id = _request;
+  elsif _decision = 'info' then
+    update public.verification_requests set status = 'info_requested', reviewer_id = auth.uid(),
+      review_note = left(btrim(_note), 500), reviewed_at = now(),
+      method = coalesce(_method, method) where id = _request;
+  elsif _decision = 'revoke' then
+    update public.verification_requests set status = 'revoked', reviewer_id = auth.uid(),
+      review_note = left(btrim(_note), 500), reviewed_at = now() where id = _request;
+    if _row.kind = 'phone' then update public.profiles set phone_verified = false where id = _row.user_id;
+    elsif _row.kind = 'identity' then update public.profiles set identity_verified = false where id = _row.user_id;
+    elsif _row.kind = 'address' then update public.profiles set address_verified = false where id = _row.user_id;
+    elsif _row.kind = 'business' and _row.business_id is not null then
+      update public.businesses set verification_status = 'rejected' where id = _row.business_id;
+    end if;
+  else
+    update public.verification_requests set
+      status = case when _decision = 'approve' then 'approved' else 'rejected' end,
+      reviewer_id = auth.uid(), review_note = left(coalesce(_note, ''), 500),
+      reviewed_at = now(), method = coalesce(_method, method)
+    where id = _request;
+    if _decision = 'approve' then
+      if _row.kind = 'phone' then update public.profiles set phone_verified = true where id = _row.user_id;
+      elsif _row.kind = 'identity' then update public.profiles set identity_verified = true where id = _row.user_id;
+      elsif _row.kind = 'address' then update public.profiles set address_verified = true where id = _row.user_id;
+      elsif _row.kind = 'business' and _row.business_id is not null then
+        update public.businesses set verification_status = 'verified', verified_at = now() where id = _row.business_id;
+      end if;
+    elsif _row.kind = 'business' and _row.business_id is not null then
+      update public.businesses set verification_status = 'rejected' where id = _row.business_id;
+    end if;
+  end if;
+
+  perform public.admin_audit_write('verification.' || _decision, 'verification_request', _request,
+    _before, (select to_jsonb(v) from public.verification_requests v where v.id = _request), _note);
+  insert into public.notifications (user_id, kind, title, body)
+  values (_row.user_id, 'verification',
+    case _decision when 'approve' then 'Your verification was approved'
+                   when 'reject' then 'Your verification was not approved'
+                   when 'info' then 'More information is needed for your verification'
+                   when 'reopen' then 'Your verification was reopened'
+                   else 'Your verification was revoked' end,
+    left(coalesce(nullif(btrim(_note), ''), 'Open Verification on your profile for details.'), 500));
+end $$;
+revoke all on function public.admin_decide_verification(uuid,text,text,text) from public;
+grant execute on function public.admin_decide_verification(uuid,text,text,text) to authenticated;
+
+create or replace function public.admin_recommendation_decide(_id uuid, _accept boolean, _note text default '')
+returns void language plpgsql security definer set search_path = public as $$
+declare _row public.resident_recommendations;
+begin
+  if not public.admin_can('verification') then raise exception 'Not allowed'; end if;
+  select * into _row from public.resident_recommendations where id = _id for update;
+  if _row.id is null then raise exception 'Recommendation not found'; end if;
+  if _row.recommender_id = auth.uid() then raise exception 'You cannot decide a recommendation you wrote'; end if;
+  update public.resident_recommendations set
+    status = case when _accept then 'accepted' else 'rejected' end,
+    reviewer_id = auth.uid(), review_note = left(coalesce(_note, ''), 500), reviewed_at = now()
+  where id = _id;
+  perform public.admin_audit_write('verification.recommendation_' || case when _accept then 'accepted' else 'rejected' end,
+    'recommendation', _id, to_jsonb(_row), null, _note);
+end $$;
+revoke all on function public.admin_recommendation_decide(uuid,boolean,text) from public;
+grant execute on function public.admin_recommendation_decide(uuid,boolean,text) to authenticated;
+
+/* An attestation is evidence, never an automatic approval: the reviewer still
+   decides. Only residents whose own address is verified may recommend. */
+create or replace function public.recommend_resident(_subject uuid, _community uuid, _statement text)
+returns uuid language plpgsql security definer set search_path = public as $$
+declare _id uuid;
+begin
+  if auth.uid() is null then raise exception 'Sign in to recommend a neighbour'; end if;
+  if _subject = auth.uid() then raise exception 'You cannot recommend yourself'; end if;
+  if not public.is_member(_community) then raise exception 'You must belong to this street'; end if;
+  if not exists (select 1 from public.memberships where user_id = _subject and community_id = _community) then
+    raise exception 'That neighbour is not in this street';
+  end if;
+  if not exists (select 1 from public.profiles where id = auth.uid() and address_verified) then
+    raise exception 'Only verified residents can recommend a neighbour';
+  end if;
+  insert into public.resident_recommendations (subject_id, recommender_id, community_id, statement)
+  values (_subject, auth.uid(), _community, btrim(_statement))
+  on conflict (subject_id, recommender_id, community_id) do update
+    set statement = excluded.statement, status = 'pending', review_note = '', reviewed_at = null
+  returning id into _id;
+  return _id;
+end $$;
+revoke all on function public.recommend_resident(uuid,uuid,text) from public;
+grant execute on function public.recommend_resident(uuid,uuid,text) to authenticated;
+
+create or replace function public.request_street_change(_to_community uuid, _reason text)
+returns uuid language plpgsql security definer set search_path = public as $$
+declare _id uuid; _from uuid;
+begin
+  if auth.uid() is null then raise exception 'Sign in to request a street change'; end if;
+  select community_id into _from from public.profiles where id = auth.uid();
+  if _to_community = _from then raise exception 'You already belong to this street'; end if;
+  if not exists (select 1 from public.communities where id = _to_community and archived_at is null) then
+    raise exception 'Street not found';
+  end if;
+  insert into public.street_change_requests (user_id, from_community, to_community, reason)
+  values (auth.uid(), _from, _to_community, btrim(_reason))
+  returning id into _id;
+  return _id;
+end $$;
+revoke all on function public.request_street_change(uuid,text) from public;
+grant execute on function public.request_street_change(uuid,text) to authenticated;
+
+/* Opening a private document is a justified, audited action, never a browse. */
+create or replace function public.admin_document_path(_request uuid, _reason text)
+returns text language plpgsql security definer set search_path = public as $$
+declare _row public.verification_requests;
+begin
+  if not public.admin_can('verification') then raise exception 'Not allowed'; end if;
+  if char_length(btrim(coalesce(_reason, ''))) < 10 then
+    raise exception 'Record a reason of at least ten characters for opening a document';
+  end if;
+  select * into _row from public.verification_requests where id = _request;
+  if _row.id is null or _row.document_path is null then raise exception 'This request has no document'; end if;
+  if not public.admin_scope_ok(null) and not exists (
+    select 1 from public.memberships m where m.user_id = _row.user_id and m.community_id = any(public.admin_scopes())
+  ) then
+    raise exception 'This document is outside your streets';
+  end if;
+  perform public.admin_audit_write('verification.document_viewed', 'verification_request', _request,
+    null, jsonb_build_object('path', _row.document_path), _reason);
+  return _row.document_path;
+end $$;
+revoke all on function public.admin_document_path(uuid,text) from public;
+grant execute on function public.admin_document_path(uuid,text) to authenticated;
+
+create or replace function public.admin_street_change_decide(_id uuid, _approve boolean, _note text default '')
+returns void language plpgsql security definer set search_path = public as $$
+declare _row public.street_change_requests; _old uuid;
+begin
+  if not public.admin_can('verification') then raise exception 'Not allowed'; end if;
+  select * into _row from public.street_change_requests where id = _id for update;
+  if _row.id is null or _row.status <> 'pending' then raise exception 'No open street change request'; end if;
+  if _row.user_id = auth.uid() then raise exception 'You cannot decide your own request'; end if;
+  if not public.admin_scope_ok(_row.to_community) then raise exception 'This street is outside your assignment'; end if;
+
+  if _approve then
+    select community_id into _old from public.profiles where id = _row.user_id;
+    perform set_config('my_street.admin_override', 'on', true);
+    update public.profiles set community_id = _row.to_community where id = _row.user_id;
+    insert into public.memberships (user_id, community_id) values (_row.user_id, _row.to_community)
+      on conflict do nothing;
+    if _old is not null then delete from public.memberships where user_id = _row.user_id and community_id = _old; end if;
+  end if;
+  update public.street_change_requests set
+    status = case when _approve then 'approved' else 'rejected' end,
+    reviewer_id = auth.uid(), review_note = left(coalesce(_note, ''), 500), reviewed_at = now()
+  where id = _id;
+  perform public.admin_audit_write('verification.street_change_' || case when _approve then 'approved' else 'rejected' end,
+    'street_change_request', _id, to_jsonb(_row), null, _note);
+  insert into public.notifications (user_id, kind, title, body)
+  values (_row.user_id, 'verification',
+    case when _approve then 'Your street change was approved' else 'Your street change was not approved' end,
+    left(coalesce(nullif(btrim(_note), ''), 'Open Verification on your profile for details.'), 500));
+end $$;
+revoke all on function public.admin_street_change_decide(uuid,boolean,text) from public;
+grant execute on function public.admin_street_change_decide(uuid,boolean,text) to authenticated;
+
+create or replace function public.request_map_contributor(_community uuid, _note text default '')
+returns uuid language plpgsql security definer set search_path = public as $$
+declare _id uuid;
+begin
+  if auth.uid() is null then raise exception 'Sign in to ask to help with the map'; end if;
+  if not public.is_member(_community) then raise exception 'Join this street first'; end if;
+  insert into public.map_contributors (user_id, community_id, note)
+  values (auth.uid(), _community, left(coalesce(_note, ''), 300))
+  on conflict (user_id, community_id) do update set note = excluded.note, status = 'pending'
+  returning id into _id;
+  return _id;
+end $$;
+revoke all on function public.request_map_contributor(uuid,text) from public;
+grant execute on function public.request_map_contributor(uuid,text) to authenticated;
+
+create or replace function public.admin_map_contributor_decide(_id uuid, _action text, _note text default '')
+returns void language plpgsql security definer set search_path = public as $$
+declare _row public.map_contributors;
+begin
+  if not public.admin_can('map') then raise exception 'Not allowed'; end if;
+  select * into _row from public.map_contributors where id = _id for update;
+  if _row.id is null then raise exception 'Contributor request not found'; end if;
+  if not public.admin_scope_ok(_row.community_id) then raise exception 'This street is outside your assignment'; end if;
+  if _action not in ('approve','reject','suspend') then raise exception 'Unknown decision'; end if;
+  update public.map_contributors set
+    status = case _action when 'approve' then 'approved' when 'reject' then 'rejected' else 'suspended' end,
+    reviewer_id = auth.uid(), review_note = left(coalesce(_note, ''), 500), reviewed_at = now()
+  where id = _id;
+  if _action = 'approve' then
+    insert into public.memberships (user_id, community_id) values (_row.user_id, _row.community_id)
+      on conflict do nothing;
+  end if;
+  perform public.admin_audit_write('map.contributor_' || _action, 'map_contributor', _id,
+    to_jsonb(_row), null, _note);
+end $$;
+revoke all on function public.admin_map_contributor_decide(uuid,text,text) from public;
+grant execute on function public.admin_map_contributor_decide(uuid,text,text) to authenticated;
+
+/* ------------------------------------------------------------------ */
+/* 13.12 Businesses and map places                                    */
+/* ------------------------------------------------------------------ */
+
+create or replace function public.admin_businesses(
+  _q text default '', _status text default 'all', _limit integer default 30, _offset integer default 0
+) returns table (
+  id uuid, name text, category text, owner_id uuid, owner_name text,
+  verification_status text, suspended_at timestamptz, is_listed boolean,
+  address_label text, created_at timestamptz, open_reports bigint, total_count bigint
+) language plpgsql stable security definer set search_path = public as $$
+declare _scope uuid[] := public.admin_scopes(); _q2 text := btrim(coalesce(_q, ''));
+begin
+  if not public.admin_can('businesses') then raise exception 'Not allowed'; end if;
+  return query
+    select b.id, b.name, b.category, b.owner_id,
+      coalesce(p.display_name, p.username, 'Neighbour'), b.verification_status,
+      b.suspended_at, b.is_listed, b.address_label, b.created_at,
+      (select count(*) from public.moderation_actions ma
+        where ma.action = 'report.filed' and ma.entity = 'business' and ma.entity_id = b.id),
+      count(*) over()
+    from public.businesses b
+    left join public.profiles p on p.id = b.owner_id
+    where (_scope is null or exists (
+        select 1 from public.memberships m where m.user_id = b.owner_id and m.community_id = any(_scope)))
+      and (_q2 = '' or b.name ilike '%' || _q2 || '%' or b.address_label ilike '%' || _q2 || '%')
+      and (_status = 'all'
+        or (_status = 'pending' and b.verification_status = 'pending')
+        or (_status = 'verified' and b.verification_status = 'verified')
+        or (_status = 'rejected' and b.verification_status = 'rejected')
+        or (_status = 'suspended' and b.suspended_at is not null))
+    order by b.created_at desc
+    limit greatest(1, least(coalesce(_limit, 30), 100))
+    offset greatest(0, coalesce(_offset, 0));
+end $$;
+revoke all on function public.admin_businesses(text,text,integer,integer) from public;
+grant execute on function public.admin_businesses(text,text,integer,integer) to authenticated;
+
+create or replace function public.admin_business_action(_business uuid, _action text, _reason text default '')
+returns void language plpgsql security definer set search_path = public as $$
+declare _row public.businesses;
+begin
+  if not public.admin_can('businesses') then raise exception 'Not allowed'; end if;
+  select * into _row from public.businesses where id = _business for update;
+  if _row.id is null then raise exception 'Business not found'; end if;
+  if not public.admin_scope_ok(null) or (public.admin_scopes() is not null and not exists (
+      select 1 from public.memberships m where m.user_id = _row.owner_id and m.community_id = any(public.admin_scopes()))) then
+    raise exception 'This business is outside your streets';
+  end if;
+  if _action in ('suspend','unlist') and char_length(btrim(coalesce(_reason, ''))) < 5 then
+    raise exception 'Give a reason';
+  end if;
+  perform set_config('my_street.admin_override', 'on', true);
+  if _action = 'verify' then
+    update public.businesses set verification_status = 'verified', verified_at = now() where id = _business;
+  elsif _action = 'reject' then
+    update public.businesses set verification_status = 'rejected', is_listed = false where id = _business;
+  elsif _action = 'suspend' then
+    update public.businesses set suspended_at = now(), suspended_reason = left(btrim(_reason), 500), is_listed = false
+    where id = _business;
+  elsif _action = 'restore' then
+    update public.businesses set suspended_at = null, suspended_reason = '' where id = _business;
+  elsif _action = 'unlist' then
+    update public.businesses set is_listed = false where id = _business;
+  else
+    raise exception 'Unknown business action';
+  end if;
+  perform public.admin_audit_write('business.' || _action, 'business', _business,
+    to_jsonb(_row), (select to_jsonb(b) from public.businesses b where b.id = _business), _reason);
+  insert into public.notifications (user_id, kind, title, body)
+  values (_row.owner_id, 'business', 'Your business listing was ' || replace(_action, '_', ' '),
+    left(coalesce(nullif(btrim(_reason), ''), 'Open My Business for details.'), 500));
+end $$;
+revoke all on function public.admin_business_action(uuid,text,text) from public;
+grant execute on function public.admin_business_action(uuid,text,text) to authenticated;
+
+create or replace function public.admin_map_places(
+  _q text default '', _limit integer default 40, _offset integer default 0
+) returns table (
+  id uuid, community_id uuid, community_name text, name text, category text,
+  location_label text, review_status text, archived_at timestamptz,
+  created_by uuid, creator_name text, created_at timestamptz, total_count bigint
+) language plpgsql stable security definer set search_path = public as $$
+declare _scope uuid[] := public.admin_scopes(); _q2 text := btrim(coalesce(_q, ''));
+begin
+  if not public.admin_can('map') then raise exception 'Not allowed'; end if;
+  return query
+    select pl.id, pl.community_id, c.name, pl.name, pl.category, pl.location_label,
+      pl.review_status, pl.archived_at, pl.created_by,
+      coalesce(p.display_name, p.username, 'Neighbour'), pl.created_at, count(*) over()
+    from public.community_places pl
+    join public.communities c on c.id = pl.community_id
+    left join public.profiles p on p.id = pl.created_by
+    where (_scope is null or pl.community_id = any(_scope))
+      and (_q2 = '' or pl.name ilike '%' || _q2 || '%' or pl.location_label ilike '%' || _q2 || '%')
+    order by pl.archived_at nulls first, pl.created_at desc
+    limit greatest(1, least(coalesce(_limit, 40), 100))
+    offset greatest(0, coalesce(_offset, 0));
+end $$;
+revoke all on function public.admin_map_places(text,integer,integer) from public;
+grant execute on function public.admin_map_places(text,integer,integer) to authenticated;
+
+create or replace function public.admin_map_place_action(_place uuid, _action text, _reason text default '')
+returns void language plpgsql security definer set search_path = public as $$
+declare _row public.community_places;
+begin
+  if not public.admin_can('map') then raise exception 'Not allowed'; end if;
+  select * into _row from public.community_places where id = _place for update;
+  if _row.id is null then raise exception 'Place not found'; end if;
+  if not public.admin_scope_ok(_row.community_id) then raise exception 'This place is outside your streets'; end if;
+  if _action = 'approve' then
+    update public.community_places set review_status = 'published', reviewed_by = auth.uid(), reviewed_at = now()
+    where id = _place;
+  elsif _action = 'reject' then
+    update public.community_places set review_status = 'rejected', reviewed_by = auth.uid(), reviewed_at = now()
+    where id = _place;
+  elsif _action = 'archive' then
+    if char_length(btrim(coalesce(_reason, ''))) < 5 then raise exception 'Give a reason'; end if;
+    update public.community_places set archived_at = now() where id = _place;
+  elsif _action = 'restore' then
+    update public.community_places set archived_at = null where id = _place;
+  else
+    raise exception 'Unknown place action';
+  end if;
+  perform public.admin_audit_write('map.place_' || _action, 'community_place', _place,
+    to_jsonb(_row), (select to_jsonb(x) from public.community_places x where x.id = _place), _reason);
+end $$;
+revoke all on function public.admin_map_place_action(uuid,text,text) from public;
+grant execute on function public.admin_map_place_action(uuid,text,text) to authenticated;
+
+create or replace function public.admin_street_request_decide(_community uuid, _approve boolean, _note text default '')
+returns void language plpgsql security definer set search_path = public as $$
+declare _row public.communities;
+begin
+  if not public.admin_can('map') and not public.admin_can('streets') then raise exception 'Not allowed'; end if;
+  select * into _row from public.communities where id = _community for update;
+  if _row.id is null or _row.status <> 'requested' then raise exception 'No street request waiting'; end if;
+  if _approve then
+    update public.communities set status = 'verified' where id = _community;
+  else
+    update public.communities set archived_at = now(),
+      archived_reason = 'Street request declined: ' || left(coalesce(_note, ''), 300)
+    where id = _community;
+  end if;
+  perform public.admin_audit_write('map.street_request_' || case when _approve then 'approved' else 'declined' end,
+    'community', _community, to_jsonb(_row), null, _note);
+  insert into public.notifications (user_id, kind, title, body)
+  values (_row.created_by, 'map',
+    case when _approve then 'Your street was added to the map' else 'Your street request was not approved' end,
+    left(coalesce(nullif(btrim(_note), ''), 'Open the map for nearby streets.'), 500));
+end $$;
+revoke all on function public.admin_street_request_decide(uuid,boolean,text) from public;
+grant execute on function public.admin_street_request_decide(uuid,boolean,text) to authenticated;
+
+/* ------------------------------------------------------------------ */
+/* 13.13 Reports                                                      */
+/* ------------------------------------------------------------------ */
+
+create or replace function public.admin_reports(
+  _source text default 'all', _status text default 'open', _limit integer default 40, _offset integer default 0
+) returns table (
+  source text, id uuid, kind text, target_id uuid, reason text, status text,
+  reporter_id uuid, reporter_name text, excerpt text, community_id uuid,
+  conversation_id uuid, created_at timestamptz, total_count bigint
+) language plpgsql stable security definer set search_path = public as $$
+declare _scope uuid[] := public.admin_scopes();
+begin
+  if not public.admin_can('reports') then raise exception 'Not allowed'; end if;
+  return query
+    with report_rows as (
+      select 'post'::text as source, r.id, 'post'::text as kind, r.post_id as target_id,
+        r.reason, r.status, r.reporter_id,
+        coalesce(rp.display_name, rp.username, 'Neighbour') as reporter_name,
+        left(po.body, 240) as excerpt, po.community_id, null::uuid as conversation_id, r.created_at
+      from public.reports r
+      join public.posts po on po.id = r.post_id
+      left join public.profiles rp on rp.id = r.reporter_id
+      union all
+      select 'message', mr.id, 'message', mr.message_id, mr.reason, mr.status, mr.reporter_id,
+        coalesce(rp.display_name, rp.username, 'Neighbour'), left(msg.body, 240),
+        cv.community_id, cv.id, mr.created_at
+      from public.message_reports mr
+      join public.messages msg on msg.id = mr.message_id
+      join public.conversations cv on cv.id = msg.conversation_id
+      left join public.profiles rp on rp.id = mr.reporter_id
+      union all
+      select 'flag', ma.id, ma.entity, ma.entity_id, coalesce(ma.detail->>'reason', ''), 'open',
+        ma.actor_id, coalesce(rp.display_name, rp.username, 'Neighbour'), null::text,
+        null::uuid, null::uuid, ma.created_at
+      from public.moderation_actions ma
+      left join public.profiles rp on rp.id = ma.actor_id
+      where ma.action = 'report.filed'
+    )
+    select rr.source, rr.id, rr.kind, rr.target_id, rr.reason, rr.status,
+      rr.reporter_id, rr.reporter_name, rr.excerpt, rr.community_id, rr.conversation_id,
+      rr.created_at, count(*) over()
+    from report_rows rr
+    where (_scope is null or (rr.community_id is not null and rr.community_id = any(_scope)))
+      and (_source = 'all' or rr.source = _source)
+      and (_status = 'all' or rr.status = _status)
+    order by rr.created_at desc
+    limit greatest(1, least(coalesce(_limit, 40), 100))
+    offset greatest(0, coalesce(_offset, 0));
+end $$;
+revoke all on function public.admin_reports(text,text,integer,integer) from public;
+grant execute on function public.admin_reports(text,text,integer,integer) to authenticated;
+
+create or replace function public.admin_report_action(
+  _source text, _id uuid, _action text, _reason text default ''
+) returns void language plpgsql security definer set search_path = public as $$
+declare _post uuid; _message uuid; _kind text;
+begin
+  if not public.admin_can('reports') then raise exception 'Not allowed'; end if;
+  if _action not in ('dismiss','action') then raise exception 'Unknown report action'; end if;
+  if _action = 'action' and char_length(btrim(coalesce(_reason, ''))) < 5 then
+    raise exception 'Give a reason for acting on a report';
+  end if;
+
+  if _source = 'post' then
+    select post_id into _post from public.reports where id = _id;
+    if _post is null then raise exception 'Report not found'; end if;
+    update public.reports set
+      status = case when _action = 'dismiss' then 'dismissed' else 'actioned' end,
+      handled_by = auth.uid(), handled_at = now()
+    where id = _id;
+    if _action = 'action' then perform public.admin_post_action(_post, 'hide', _reason); end if;
+  elsif _source = 'message' then
+    select message_id into _message from public.message_reports where id = _id;
+    if _message is null then raise exception 'Report not found'; end if;
+    update public.message_reports set
+      status = case when _action = 'dismiss' then 'dismissed' else 'actioned' end,
+      handled_by = auth.uid(), handled_at = now()
+    where id = _id;
+    if _action = 'action' then
+      insert into public.content_archive (entity, entity_id, author_id, body, removed_by, reason)
+      select 'message', m.id, m.sender_id, m.body, auth.uid(), btrim(_reason)
+      from public.messages m where m.id = _message;
+      delete from public.messages where id = _message;
+    end if;
+  elsif _source = 'flag' then
+    select entity, entity_id into _kind, _post from public.moderation_actions where id = _id and action = 'report.filed';
+    if _kind is null then raise exception 'Report not found'; end if;
+  else
+    raise exception 'Unknown report source';
+  end if;
+
+  perform public.admin_audit_write('report.' || _action, coalesce(_kind, _source), _id,
+    null, jsonb_build_object('action', _action, 'target', coalesce(_post, _message)), _reason);
+end $$;
+revoke all on function public.admin_report_action(text,uuid,text,text) from public;
+grant execute on function public.admin_report_action(text,uuid,text,text) to authenticated;
+
+/* ------------------------------------------------------------------ */
+/* 13.14 Settings, announcements and audit                            */
+/* ------------------------------------------------------------------ */
+
+insert into public.platform_settings (key, value, is_public) values
+  ('platform_name', '"MY STREET"'::jsonb, true),
+  ('tagline', '"One street, one people."'::jsonb, true),
+  ('community_guidelines', '"Be kind. Report problems instead of arguing. Never share a neighbour''s address, phone or documents."'::jsonb, true),
+  ('verification_requirements', '{"document_required": false, "accepts_alternatives": true}'::jsonb, true),
+  ('resident_verification_methods', '["location","document","neighbour","street_admin","in_person","landlord"]'::jsonb, true),
+  ('street_membership_rules', '"One home street per account. Street changes are reviewed by a verification reviewer."'::jsonb, true),
+  ('post_restrictions', '{"max_length": 3000, "links_allowed": true}'::jsonb, true),
+  ('upload_limits', '{"bytes": 8388608, "formats": ["image/jpeg","image/png","image/webp","image/gif"]}'::jsonb, true),
+  ('business_categories', '["shop","service","restaurant","pharmacy","school","market","public_place","event","atm","hospital","petrol","mama_put","church","mosque"]'::jsonb, true),
+  ('map_contribution_rules', '"Public places, landmarks and street records only. A resident''s home coordinates are never published."'::jsonb, true),
+  ('moderation_thresholds', '{"auto_hide_reports": 3}'::jsonb, true),
+  ('notification_defaults', '{"push": true, "email": false}'::jsonb, true),
+  ('maintenance_notice', '""'::jsonb, true)
+on conflict (key) do nothing;
+
+create or replace function public.admin_settings()
+returns table (key text, value jsonb, is_public boolean, updated_at timestamptz)
+language plpgsql stable security definer set search_path = public as $$
+begin
+  if not public.admin_can('settings') then raise exception 'Not allowed'; end if;
+  return query select s.key, s.value, s.is_public, s.updated_at
+    from public.platform_settings s order by s.key;
+end $$;
+revoke all on function public.admin_settings() from public;
+grant execute on function public.admin_settings() to authenticated;
+
+create or replace function public.admin_save_setting(_key text, _value jsonb, _reason text default '')
+returns void language plpgsql security definer set search_path = public as $$
+declare _row public.platform_settings;
+begin
+  if not public.admin_can('settings') then raise exception 'Not allowed'; end if;
+  if _key in ('moderation_thresholds','verification_requirements','resident_verification_methods','street_membership_rules')
+     and not public.is_super_admin() then
+    raise exception 'Only the Super Admin can change verification and moderation thresholds';
+  end if;
+  if jsonb_typeof(_value) is null then raise exception 'A value is required'; end if;
+  select * into _row from public.platform_settings where key = _key for update;
+  if _row.key is null then raise exception 'Unknown setting'; end if;
+  update public.platform_settings set value = _value, updated_by = auth.uid(), updated_at = now() where key = _key;
+  perform public.admin_audit_write('setting.updated', 'platform_setting', null,
+    jsonb_build_object('key', _key, 'value', _row.value), jsonb_build_object('key', _key, 'value', _value), _reason);
+end $$;
+revoke all on function public.admin_save_setting(text,jsonb,text) from public;
+grant execute on function public.admin_save_setting(text,jsonb,text) to authenticated;
+
+create or replace function public.admin_audit_log(
+  _q text default '', _limit integer default 50, _offset integer default 0
+) returns table (
+  id uuid, actor_id uuid, actor_name text, action text, entity text, entity_id uuid,
+  before_state jsonb, after_state jsonb, reason text, created_at timestamptz, total_count bigint
+) language plpgsql stable security definer set search_path = public as $$
+declare _q2 text := btrim(coalesce(_q, ''));
+begin
+  if not public.admin_can('audit') then raise exception 'Not allowed'; end if;
+  return query
+    select a.id, a.actor_id, coalesce(p.display_name, p.username, 'System'), a.action, a.entity,
+      a.entity_id, a.before_state, a.after_state, a.reason, a.created_at, count(*) over()
+    from public.admin_audit a
+    left join public.profiles p on p.id = a.actor_id
+    where (_q2 = '' or a.action ilike '%' || _q2 || '%' or a.entity ilike '%' || _q2 || '%'
+      or a.reason ilike '%' || _q2 || '%')
+    order by a.created_at desc
+    limit greatest(1, least(coalesce(_limit, 50), 100))
+    offset greatest(0, coalesce(_offset, 0));
+end $$;
+revoke all on function public.admin_audit_log(text,integer,integer) from public;
+grant execute on function public.admin_audit_log(text,integer,integer) to authenticated;
+
+create or replace function public.admin_announcements()
+returns table (
+  id uuid, audience text, community_id uuid, community_name text, kind text, severity text,
+  title text, body text, published boolean, retracted_at timestamptz, expires_at timestamptz,
+  created_at timestamptz
+) language plpgsql stable security definer set search_path = public as $$
+begin
+  if not public.admin_can('publish') then raise exception 'Not allowed'; end if;
+  return query
+    select a.id, a.audience, a.community_id, c.name, a.kind, a.severity, a.title, a.body,
+      a.published, a.retracted_at, a.expires_at, a.created_at
+    from public.platform_announcements a
+    left join public.communities c on c.id = a.community_id
+    order by a.created_at desc limit 100;
+end $$;
+revoke all on function public.admin_announcements() from public;
+grant execute on function public.admin_announcements() to authenticated;
+
+create or replace function public.admin_publish_announcement(
+  _audience text, _community uuid, _kind text, _severity text, _title text, _body text,
+  _expires timestamp with time zone default null
+) returns uuid language plpgsql security definer set search_path = public as $$
+declare _id uuid;
+begin
+  if not public.admin_can('publish') then raise exception 'Not allowed'; end if;
+  if _audience not in ('all','street') then raise exception 'Unknown audience'; end if;
+  if _audience = 'street' and (_community is null or not public.admin_scope_ok(_community)) then
+    raise exception 'Choose a street you administer';
+  end if;
+  if _kind not in ('notice','announcement','service','maintenance','safety','policy','verification') then
+    raise exception 'Unknown announcement type';
+  end if;
+  if _severity not in ('info','warning','critical') then raise exception 'Unknown severity'; end if;
+  insert into public.platform_announcements (author_id, audience, community_id, kind, severity, title, body, expires_at)
+  values (auth.uid(), _audience, case when _audience = 'street' then _community else null end,
+          _kind, _severity, btrim(_title), btrim(_body), _expires)
+  returning id into _id;
+  perform public.admin_audit_write('announcement.published', 'platform_announcement', _id, null,
+    jsonb_build_object('audience', _audience, 'title', _title, 'kind', _kind), '');
+  return _id;
+end $$;
+revoke all on function public.admin_publish_announcement(text,uuid,text,text,text,text,timestamptz) from public;
+grant execute on function public.admin_publish_announcement(text,uuid,text,text,text,text,timestamptz) to authenticated;
+
+create or replace function public.admin_retract_announcement(_id uuid, _reason text default '')
+returns void language plpgsql security definer set search_path = public as $$
+declare _row public.platform_announcements;
+begin
+  if not public.admin_can('publish') then raise exception 'Not allowed'; end if;
+  select * into _row from public.platform_announcements where id = _id for update;
+  if _row.id is null then raise exception 'Announcement not found'; end if;
+  update public.platform_announcements set retracted_at = now(), published = false where id = _id;
+  perform public.admin_audit_write('announcement.retracted', 'platform_announcement', _id,
+    to_jsonb(_row), null, _reason);
+end $$;
+revoke all on function public.admin_retract_announcement(uuid,text) from public;
+grant execute on function public.admin_retract_announcement(uuid,text) to authenticated;
+
+/* ------------------------------------------------------------------ */
+/* 13.15 Administrative roles                                         */
+/* ------------------------------------------------------------------ */
+
+create or replace function public.admin_roles_all()
+returns table (
+  id uuid, user_id uuid, user_name text, username text, role text,
+  community_id uuid, community_name text, permissions text[],
+  granted_at timestamptz, note text
+) language plpgsql stable security definer set search_path = public as $$
+begin
+  if not public.admin_can('roles') then raise exception 'Not allowed'; end if;
+  return query
+    select r.id, r.user_id, coalesce(p.display_name, p.username, 'Neighbour'), p.username,
+      r.role, r.community_id, c.name, r.permissions, r.granted_at, r.note
+    from public.admin_roles r
+    left join public.profiles p on p.id = r.user_id
+    left join public.communities c on c.id = r.community_id
+    where r.revoked_at is null
+    order by r.role, r.granted_at desc;
+end $$;
+revoke all on function public.admin_roles_all() from public;
+grant execute on function public.admin_roles_all() to authenticated;
+
+create or replace function public.admin_grant_role(
+  _user uuid, _role text, _community uuid default null,
+  _permissions text[] default '{}', _note text default ''
+) returns uuid language plpgsql security definer set search_path = public as $$
+declare _id uuid; _allowed text[] := array['overview','users','content','streets','chat','publish','verification','businesses','map','reports','settings','audit'];
+begin
+  if not public.is_super_admin() then raise exception 'Only the Super Admin can grant administrative roles'; end if;
+  if _role not in ('platform_admin','moderator','verification_reviewer','street_admin') then
+    raise exception 'This role cannot be granted from the control centre';
+  end if;
+  if _role = 'street_admin' and _community is null then raise exception 'Choose the street for this administrator'; end if;
+  if _role <> 'street_admin' and _community is not null then raise exception 'Only a street administrator is scoped to a street'; end if;
+  if _role = 'platform_admin' and exists (
+    select 1 from unnest(coalesce(_permissions, '{}'::text[])) p where p <> all(_allowed)
+  ) then raise exception 'Unknown permission in the list'; end if;
+  if not exists (select 1 from public.profiles where id = _user) then raise exception 'Account not found'; end if;
+  if public.is_super_admin(_user) then raise exception 'The platform owner already holds the highest role'; end if;
+
+  insert into public.admin_roles (user_id, role, community_id, permissions, granted_by, note)
+  values (_user, _role, _community,
+    case when _role = 'platform_admin' then coalesce(_permissions, '{}'::text[]) else '{}'::text[] end,
+    auth.uid(), left(coalesce(_note, ''), 300))
+  returning id into _id;
+
+  perform public.admin_audit_write('role.granted', 'admin_role', _id, null,
+    jsonb_build_object('user_id', _user, 'role', _role, 'community_id', _community), _note);
+  insert into public.notifications (user_id, kind, title, body)
+  values (_user, 'admin', 'You were given an administrative role',
+    left('Role: ' || replace(_role, '_', ' ') || case when _community is not null then ' for one street' else '' end, 500));
+  return _id;
+end $$;
+revoke all on function public.admin_grant_role(uuid,text,uuid,text[],text) from public;
+grant execute on function public.admin_grant_role(uuid,text,uuid,text[],text) to authenticated;
+
+create or replace function public.admin_revoke_role(_id uuid, _reason text)
+returns void language plpgsql security definer set search_path = public as $$
+declare _row public.admin_roles;
+begin
+  if not public.is_super_admin() then raise exception 'Only the Super Admin can revoke administrative roles'; end if;
+  select * into _row from public.admin_roles where id = _id for update;
+  if _row.id is null then raise exception 'Role not found'; end if;
+  if _row.role = 'super_admin' then raise exception 'The platform owner is provisioned separately'; end if;
+  if char_length(btrim(coalesce(_reason, ''))) < 5 then raise exception 'Give a reason'; end if;
+  update public.admin_roles set revoked_at = now(), revoked_by = auth.uid() where id = _id;
+  perform public.admin_audit_write('role.revoked', 'admin_role', _id, to_jsonb(_row), null, _reason);
+  insert into public.notifications (user_id, kind, title, body)
+  values (_row.user_id, 'admin', 'Your administrative role ended', left(btrim(_reason), 500));
+end $$;
+revoke all on function public.admin_revoke_role(uuid,text) from public;
+grant execute on function public.admin_revoke_role(uuid,text) to authenticated;
+
+/* ------------------------------------------------------------------ */
+/* 13.16 Owner provisioning exception                                 */
+/* ------------------------------------------------------------------ */
+
+create or replace function public.provision_platform_owner(_user uuid, _note text default '')
+returns void language plpgsql security definer set search_path = public as $$
+declare _existing uuid;
+begin
+  if not exists (select 1 from public.profiles where id = _user) then
+    raise exception 'Create the owner account first, then provision it here';
+  end if;
+  select user_id into _existing from public.platform_owner where singleton;
+  if _existing is not null and _existing <> _user then
+    raise exception 'A different account is already the platform owner';
+  end if;
+
+  perform set_config('my_street.owner_provision', 'on', true);
+  insert into public.platform_owner (singleton, user_id, note) values (true, _user, left(coalesce(_note, ''), 300))
+    on conflict (singleton) do nothing;
+  insert into public.admin_roles (user_id, role, permissions, granted_by, note)
+  values (_user, 'super_admin', '{}'::text[], null, 'Platform owner provisioning')
+  on conflict do nothing;
+
+  insert into public.admin_audit (actor_id, action, entity, entity_id, after_state, reason)
+  values (null, 'owner.provisioned', 'profile', _user,
+    jsonb_build_object('user_id', _user, 'exception', 'owner_identity'), left(coalesce(_note, ''), 500));
+end $$;
+revoke all on function public.provision_platform_owner(uuid,text) from public;
+revoke all on function public.provision_platform_owner(uuid,text) from authenticated;
+revoke all on function public.provision_platform_owner(uuid,text) from anon;
+grant execute on function public.provision_platform_owner(uuid,text) to service_role;
+
+/* The owner's resident membership without residency documents. Only the
+   provisioned owner can call it, and every use is audited. */
+create or replace function public.owner_set_residency(_community uuid, _note text default '')
+returns void language plpgsql security definer set search_path = public as $$
+begin
+  if auth.uid() is null or not exists (select 1 from public.platform_owner where user_id = auth.uid()) then
+    raise exception 'This is reserved for the provisioned platform owner';
+  end if;
+  if not exists (select 1 from public.communities where id = _community and archived_at is null) then
+    raise exception 'Street not found';
+  end if;
+  perform set_config('my_street.admin_override', 'on', true);
+  update public.profiles set community_id = _community, address_verified = true where id = auth.uid();
+  insert into public.memberships (user_id, community_id) values (auth.uid(), _community)
+    on conflict do nothing;
+  perform public.admin_audit_write('owner.residency_assigned', 'community', _community, null,
+    jsonb_build_object('method', 'owner_exception'), _note);
+end $$;
+revoke all on function public.owner_set_residency(uuid,text) from public;
+grant execute on function public.owner_set_residency(uuid,text) to authenticated;
+
+create or replace function public.owner_required()
+returns boolean language sql stable security definer set search_path = public as $$
+  select not exists (select 1 from public.platform_owner);
+$$;
+revoke all on function public.owner_required() from public;
+grant execute on function public.owner_required() to service_role;
+
+/* ------------------------------------------------------------------ */
+/* 13.17 Guards that now understand administrative overrides          */
+/* ------------------------------------------------------------------ */
+
+create or replace function public.guard_post_edit() returns trigger
+language plpgsql security definer set search_path = public as $$
+begin
+  if not public.is_mod() and current_setting('my_street.admin_override', true) is distinct from 'on' then
+    new.hidden := old.hidden;
+    new.community_id := old.community_id;
+    new.author_id := old.author_id;
+    new.issue_reference := old.issue_reference;
+    new.issue_status := old.issue_status;
+    new.issue_type := old.issue_type;
+    new.category := old.category;
+  end if;
+  if new.body is distinct from old.body or new.media_path is distinct from old.media_path then
+    new.edited_at := now();
+  end if;
+  return new;
+end $$;
+
+create or replace function public.guard_notice_edit() returns trigger
+language plpgsql security definer set search_path = public as $$
+begin
+  if not public.is_mod() and current_setting('my_street.admin_override', true) is distinct from 'on' then
+    new.community_id := old.community_id;
+    new.author_id := old.author_id;
+    new.kind := old.kind;
+    new.severity := old.severity;
+    new.title := old.title;
+    new.body := old.body;
+    new.official := old.official;
+    new.expires_at := old.expires_at;
+    new.created_at := old.created_at;
+  end if;
+  return new;
+end $$;
+
+create or replace function public.guard_profile_flags() returns trigger
+language plpgsql security definer set search_path = public as $$
+begin
+  if not public.is_mod() and current_setting('my_street.admin_override', true) is distinct from 'on' then
+    new.phone_verified := old.phone_verified;
+    if current_setting('my_street.residency_confirm', true) is distinct from 'on' then
+      new.address_verified := old.address_verified;
+    end if;
+    new.identity_verified := old.identity_verified;
+    if current_setting('my_street.username_change', true) is distinct from 'on' then
+      new.username := old.username;
+      new.username_changed_at := old.username_changed_at;
+    end if;
+  end if;
+  return new;
+end $$;
+
+create or replace function public.guard_business_flags() returns trigger
+language plpgsql security definer set search_path = public as $$
+begin
+  if not public.is_mod() and current_setting('my_street.admin_override', true) is distinct from 'on' then
+    new.verification_status := old.verification_status;
+    new.verified_at := old.verified_at;
+    new.owner_id := old.owner_id;
+    if old.verification_status <> 'verified' then
+      new.is_listed := false;
+    end if;
+  end if;
+  new.updated_at := now();
+  return new;
+end $$;
+
+/* Auto-hide now follows the platform threshold instead of a hardcoded three. */
+create or replace function public.auto_hide_reported() returns trigger
+language plpgsql security definer set search_path = public as $$
+declare _threshold integer := 3;
+begin
+  select coalesce((value->>'auto_hide_reports')::integer, 3) into _threshold
+    from public.platform_settings where key = 'moderation_thresholds';
+  _threshold := greatest(1, least(coalesce(_threshold, 3), 20));
+  if (select count(*) from public.reports where post_id = new.post_id) >= _threshold then
+    perform set_config('my_street.admin_override', 'on', true);
+    update public.posts set hidden = true where id = new.post_id;
+    perform set_config('my_street.admin_override', 'off', true);
+  end if;
+  return new;
+end $$;
+
+/* Archived streets and hidden comments leave public reads. */
+drop policy if exists "read communities" on public.communities;
+create policy "read communities" on public.communities
+  for select to authenticated using (archived_at is null or public.admin_can('streets'));
+
+drop policy if exists "read comments" on public.comments;
+create policy "read comments" on public.comments
+  for select to authenticated using (
+    (not hidden or author_id = auth.uid() or public.admin_can('content'))
+    and exists (select 1 from public.posts p where p.id = post_id)
+  );
+
+drop policy if exists "members read community places" on public.community_places;
+create policy "members read community places" on public.community_places
+  for select to authenticated using (
+    (archived_at is null and review_status <> 'rejected' and (public.is_member(community_id) or public.is_mod()))
+    or public.admin_can('map')
+  );
+drop policy if exists "followers read places" on public.community_places;
+create policy "followers read places" on public.community_places
+  for select to authenticated using (
+    archived_at is null and review_status <> 'rejected' and exists (
+      select 1 from public.community_follows f
+      where f.user_id = auth.uid() and f.community_id = community_places.community_id
+    )
+  );
+
+/* A suspended group keeps its history readable but accepts no new messages. */
+create or replace function public.can_send_message(_conversation uuid)
+returns boolean language sql stable security definer set search_path = public as $$
+  select exists (
+    select 1 from public.conversations c
+    join public.conversation_members mine on mine.conversation_id = c.id and mine.user_id = auth.uid()
+    where c.id = _conversation and c.suspended_at is null and mine.status = 'active' and (
+      (c.kind = 'community' and public.is_member(c.community_id))
+      or (c.kind = 'direct' and not exists (
+        select 1 from public.conversation_members other
+        join public.user_blocks b on (b.blocker_id = auth.uid() and b.blocked_id = other.user_id) or (b.blocker_id = other.user_id and b.blocked_id = auth.uid())
+        where other.conversation_id = c.id and other.user_id <> auth.uid()
+      ))
+    )
+  );
+$$;
+
+/* Comments cannot be added to a locked post. */
+create or replace function public.guard_locked_comments() returns trigger
+language plpgsql security definer set search_path = public as $$
+begin
+  if exists (select 1 from public.posts where id = new.post_id and comments_locked)
+     and current_setting('my_street.admin_override', true) is distinct from 'on' then
+    raise exception 'Comments are closed on this post';
+  end if;
+  return new;
+end $$;
+drop trigger if exists comments_locked on public.comments;
+create trigger comments_locked before insert on public.comments
+  for each row execute function public.guard_locked_comments();
+
+  end if;
+end $install$;
+
+-- ============================================================================
+-- MY STREET — NIGERIA-WIDE SCHEMA
+-- Paste this whole file into the Supabase SQL Editor and press Run.
+--
+-- What this creates:
+--   states (37) + lgas (774, official INEC list)          -- reference data
+--   groups (one per place: state / LGA / street)          -- user-created
+--   group_follows                                          -- who follows what
+--   post_media                                             -- media attached to posts
+--   profiles, posts, comments, reactions, saves, activities, communities,
+--   memberships, community_follows + the private post-media bucket.
+--
+-- Rules enforced by the database itself (not only by the browser):
+--   * A group can only name a real state and a real LGA of that state.
+--   * Exactly ONE group per place (state, LGA or street). A duplicate is
+--     rejected by a unique index even if two people submit at the same time.
+--     Rejected groups are excluded, so a place can be submitted again later.
+--   * New groups are always 'pending' and invisible to the public until an
+--     admin sets 'approved'. Rejected groups stay hidden.
+--   * Only a group admin can change a group's status.
+--   * Following a group inserts the membership the feed and post-media
+--     policies already use, so posting to a followed group works everywhere.
+--   * posts.group_id is filled in from the group, which also fills
+--     posts.community_id, so there is one source of truth for the place.
+--
+-- Admin: change the email below to your own, and set the same address as
+-- VITE_ADMIN_EMAIL in .env. There is no other way to become a group admin.
+--
+-- What this does NOT create: chat/messages, reports and moderation, the admin
+-- control centre, business/POS, verification and residency, community desk,
+-- map issues, notifications. Those live in install_full_backend.sql. If you
+-- want the complete app, run install_full_backend.sql FIRST and then run this
+-- file: every statement here is guarded, so it only adds what is missing.
+-- Do not run install_full_backend.sql after this one.
+--
+-- Safe to re-run: CREATE TABLE IF NOT EXISTS, ADD COLUMN IF NOT EXISTS, and
+-- policies are only created when the name is not already present.
+-- No DROP TABLE, no DELETE.
+-- ============================================================================
+
+-- Helper: create a policy only when it is missing, so an existing hardened
+-- install (moderator-aware policies) is never replaced by this file.
+create or replace function pg_temp.ensure_policy(
+  _schema text,
+  _table text,
+  _name text,
+  _ddl text
+) returns void language plpgsql as $$
+begin
+  if not exists (
+    select 1 from pg_policies
+    where schemaname = _schema and tablename = _table and policyname = _name
+  ) then
+    execute _ddl;
+  end if;
+end $$;
+
+-- ----------------------------------------------------------------------------
+-- 1. Official places: 36 states + FCT, and all 774 LGAs
+-- ----------------------------------------------------------------------------
+create table if not exists public.states (
+  id uuid primary key default gen_random_uuid(),
+  name text not null unique,
+  created_at timestamptz not null default now()
+);
+
+create table if not exists public.lgas (
+  id uuid primary key default gen_random_uuid(),
+  name text not null,
+  state_name text not null references public.states (name) on update cascade,
+  created_at timestamptz not null default now(),
+  unique (name, state_name)
+);
+
+create index if not exists lgas_state_idx on public.lgas (state_name, name);
+
+grant select on public.states to anon, authenticated;
+grant select on public.lgas to anon, authenticated;
+grant all on public.states to service_role;
+grant all on public.lgas to service_role;
+
+alter table public.states enable row level security;
+alter table public.lgas enable row level security;
+
+select pg_temp.ensure_policy('public', 'states', 'anyone reads states',
+  $ddl$create policy "anyone reads states" on public.states for select to anon, authenticated using (true)$ddl$);
+select pg_temp.ensure_policy('public', 'lgas', 'anyone reads lgas',
+  $ddl$create policy "anyone reads lgas" on public.lgas for select to anon, authenticated using (true)$ddl$);
+
+-- ----------------------------------------------------------------------------

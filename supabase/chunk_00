@@ -1,0 +1,1000 @@
+do $install$
+begin
+  if to_regclass('public.user_roles') is null then
+
+create type public.app_role as enum ('admin','moderator','user');
+create table public.user_roles (id uuid primary key default gen_random_uuid(), user_id uuid references auth.users(id) on delete cascade not null, role app_role not null, unique(user_id, role));
+grant select on public.user_roles to authenticated; grant all on public.user_roles to service_role;
+alter table public.user_roles enable row level security;
+create policy "own roles" on public.user_roles for select to authenticated using (user_id = auth.uid());
+create or replace function public.has_role(_user_id uuid, _role app_role) returns boolean language sql stable security definer set search_path = public as $$ select exists (select 1 from public.user_roles where user_id=_user_id and role=_role) $$;
+
+create table public.communities (
+  id uuid primary key default gen_random_uuid(),
+  name text not null check (char_length(name) between 2 and 80),
+  kind text not null default 'street' check (kind in ('street','neighbourhood','village','estate','layout','area','landmark')),
+  area text not null default '' check (char_length(area) <= 120),
+  status text not null default 'requested' check (status in ('requested','verified')),
+  created_by uuid not null default auth.uid(),
+  created_at timestamptz not null default now()
+);
+grant select, insert on public.communities to authenticated; grant all on public.communities to service_role;
+alter table public.communities enable row level security;
+create policy "read communities" on public.communities for select to authenticated using (true);
+create policy "request community" on public.communities for insert to authenticated with check (created_by = auth.uid() and status = 'requested');
+create policy "mods update communities" on public.communities for update to authenticated using (public.has_role(auth.uid(),'moderator') or public.has_role(auth.uid(),'admin'));
+grant update on public.communities to authenticated;
+
+create table public.profiles (
+  id uuid primary key references auth.users(id) on delete cascade,
+  display_name text not null default '' check (char_length(display_name) <= 40),
+  community_id uuid references public.communities(id) on delete set null,
+  created_at timestamptz not null default now()
+);
+grant select, insert, update on public.profiles to authenticated; grant all on public.profiles to service_role;
+alter table public.profiles enable row level security;
+create policy "read profiles" on public.profiles for select to authenticated using (true);
+create policy "insert own profile" on public.profiles for insert to authenticated with check (id = auth.uid());
+create policy "update own profile" on public.profiles for update to authenticated using (id = auth.uid()) with check (id = auth.uid());
+
+create or replace function public.handle_new_user() returns trigger language plpgsql security definer set search_path = public as $$
+begin
+  insert into public.profiles (id, display_name) values (new.id, left(coalesce(new.raw_user_meta_data->>'display_name', new.raw_user_meta_data->>'full_name', split_part(new.email,'@',1), ''), 40)) on conflict do nothing;
+  return new;
+end $$;
+create trigger on_auth_user_created after insert on auth.users for each row execute function public.handle_new_user();
+
+create table public.memberships (
+  user_id uuid not null default auth.uid(),
+  community_id uuid not null references public.communities(id) on delete cascade,
+  created_at timestamptz not null default now(),
+  primary key (user_id, community_id)
+);
+grant select, insert, delete on public.memberships to authenticated; grant all on public.memberships to service_role;
+alter table public.memberships enable row level security;
+create policy "read own memberships" on public.memberships for select to authenticated using (user_id = auth.uid());
+create policy "join" on public.memberships for insert to authenticated with check (user_id = auth.uid());
+create policy "leave" on public.memberships for delete to authenticated using (user_id = auth.uid());
+
+create or replace function public.is_member(_community uuid) returns boolean language sql stable security definer set search_path = public as $$ select exists (select 1 from public.memberships where user_id = auth.uid() and community_id = _community) $$;
+create or replace function public.is_mod() returns boolean language sql stable security definer set search_path = public as $$ select public.has_role(auth.uid(),'moderator') or public.has_role(auth.uid(),'admin') $$;
+
+create table public.posts (
+  id uuid primary key default gen_random_uuid(),
+  community_id uuid not null references public.communities(id) on delete cascade,
+  author_id uuid not null default auth.uid() references public.profiles(id) on delete cascade,
+  category text not null default 'community' check (category in ('community','news','buy_sell','services','help','events','business','electricity','water','traffic','flood','road')),
+  body text not null check (char_length(body) between 1 and 3000),
+  hidden boolean not null default false,
+  created_at timestamptz not null default now()
+);
+create index posts_community_created on public.posts (community_id, created_at desc);
+grant select, insert, delete, update on public.posts to authenticated; grant all on public.posts to service_role;
+alter table public.posts enable row level security;
+create policy "members read posts" on public.posts for select to authenticated using ((public.is_member(community_id) and (not hidden or author_id = auth.uid())) or public.is_mod());
+create policy "members post" on public.posts for insert to authenticated with check (author_id = auth.uid() and public.is_member(community_id) and hidden = false);
+create policy "delete own post" on public.posts for delete to authenticated using (author_id = auth.uid() or public.is_mod());
+create policy "mods moderate" on public.posts for update to authenticated using (public.is_mod());
+
+create table public.comments (
+  id uuid primary key default gen_random_uuid(),
+  post_id uuid not null references public.posts(id) on delete cascade,
+  parent_id uuid references public.comments(id) on delete cascade,
+  author_id uuid not null default auth.uid() references public.profiles(id) on delete cascade,
+  body text not null check (char_length(body) between 1 and 1000),
+  created_at timestamptz not null default now()
+);
+create index comments_post on public.comments (post_id, created_at);
+grant select, insert, delete on public.comments to authenticated; grant all on public.comments to service_role;
+alter table public.comments enable row level security;
+create policy "read comments" on public.comments for select to authenticated using (exists (select 1 from public.posts p where p.id = post_id));
+create policy "add comment" on public.comments for insert to authenticated with check (author_id = auth.uid() and exists (select 1 from public.posts p where p.id = post_id and public.is_member(p.community_id)));
+create policy "delete own comment" on public.comments for delete to authenticated using (author_id = auth.uid() or public.is_mod());
+
+create table public.reactions (post_id uuid not null references public.posts(id) on delete cascade, user_id uuid not null default auth.uid(), created_at timestamptz not null default now(), primary key (post_id, user_id));
+grant select, insert, delete on public.reactions to authenticated; grant all on public.reactions to service_role;
+alter table public.reactions enable row level security;
+create policy "read reactions" on public.reactions for select to authenticated using (exists (select 1 from public.posts p where p.id = post_id));
+create policy "react" on public.reactions for insert to authenticated with check (user_id = auth.uid() and exists (select 1 from public.posts p where p.id = post_id));
+create policy "unreact" on public.reactions for delete to authenticated using (user_id = auth.uid());
+
+create table public.saves (post_id uuid not null references public.posts(id) on delete cascade, user_id uuid not null default auth.uid(), created_at timestamptz not null default now(), primary key (post_id, user_id));
+grant select, insert, delete on public.saves to authenticated; grant all on public.saves to service_role;
+alter table public.saves enable row level security;
+create policy "own saves" on public.saves for select to authenticated using (user_id = auth.uid());
+create policy "save" on public.saves for insert to authenticated with check (user_id = auth.uid());
+create policy "unsave" on public.saves for delete to authenticated using (user_id = auth.uid());
+
+create table public.reports (
+  id uuid primary key default gen_random_uuid(),
+  post_id uuid not null references public.posts(id) on delete cascade,
+  reporter_id uuid not null default auth.uid(),
+  reason text not null check (char_length(reason) between 1 and 300),
+  created_at timestamptz not null default now(),
+  unique (post_id, reporter_id)
+);
+grant select, insert on public.reports to authenticated; grant all on public.reports to service_role;
+alter table public.reports enable row level security;
+create policy "file report" on public.reports for insert to authenticated with check (reporter_id = auth.uid() and exists (select 1 from public.posts p where p.id = post_id));
+create policy "mods read reports" on public.reports for select to authenticated using (public.is_mod() or reporter_id = auth.uid());
+
+create or replace function public.auto_hide_reported() returns trigger language plpgsql security definer set search_path = public as $$
+begin
+  if (select count(*) from public.reports where post_id = new.post_id) >= 3 then
+    update public.posts set hidden = true where id = new.post_id;
+  end if;
+  return new;
+end $$;
+create trigger reports_auto_hide after insert on public.reports for each row execute function public.auto_hide_reported();
+
+ALTER TABLE public.posts
+  ADD COLUMN latitude double precision,
+  ADD COLUMN longitude double precision,
+  ADD COLUMN location_label text;
+
+ALTER TABLE public.posts
+  ADD CONSTRAINT posts_map_coordinates_complete CHECK (
+    (latitude IS NULL AND longitude IS NULL)
+    OR (latitude IS NOT NULL AND longitude IS NOT NULL AND location_label IS NOT NULL AND btrim(location_label) <> '')
+  ),
+  ADD CONSTRAINT posts_latitude_valid CHECK (latitude IS NULL OR latitude BETWEEN -90 AND 90),
+  ADD CONSTRAINT posts_longitude_valid CHECK (longitude IS NULL OR longitude BETWEEN -180 AND 180);
+
+CREATE TABLE public.community_places (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  community_id uuid NOT NULL REFERENCES public.communities(id) ON DELETE CASCADE,
+  created_by uuid NOT NULL DEFAULT auth.uid(),
+  name text NOT NULL,
+  category text NOT NULL,
+  description text NOT NULL DEFAULT '',
+  location_label text NOT NULL,
+  latitude double precision NOT NULL,
+  longitude double precision NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT community_places_name_length CHECK (char_length(btrim(name)) BETWEEN 2 AND 100),
+  CONSTRAINT community_places_category_valid CHECK (category IN ('business','shop','service','restaurant','pharmacy','school','market','public_place','event')),
+  CONSTRAINT community_places_description_length CHECK (char_length(description) <= 1000),
+  CONSTRAINT community_places_label_length CHECK (char_length(btrim(location_label)) BETWEEN 2 AND 160),
+  CONSTRAINT community_places_latitude_valid CHECK (latitude BETWEEN -90 AND 90),
+  CONSTRAINT community_places_longitude_valid CHECK (longitude BETWEEN -180 AND 180)
+);
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.community_places TO authenticated;
+GRANT ALL ON public.community_places TO service_role;
+ALTER TABLE public.community_places ENABLE ROW LEVEL SECURITY;
+CREATE POLICY "members read community places" ON public.community_places FOR SELECT TO authenticated USING (public.is_member(community_id) OR public.is_mod());
+CREATE POLICY "members add community places" ON public.community_places FOR INSERT TO authenticated WITH CHECK (created_by = auth.uid() AND public.is_member(community_id));
+CREATE POLICY "creators update community places" ON public.community_places FOR UPDATE TO authenticated USING (created_by = auth.uid() OR public.is_mod()) WITH CHECK (created_by = auth.uid() OR public.is_mod());
+CREATE POLICY "creators delete community places" ON public.community_places FOR DELETE TO authenticated USING (created_by = auth.uid() OR public.is_mod());
+
+CREATE TABLE public.conversations (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  community_id uuid REFERENCES public.communities(id) ON DELETE CASCADE,
+  kind text NOT NULL,
+  title text NOT NULL DEFAULT '',
+  category text NOT NULL DEFAULT 'general',
+  created_by uuid NOT NULL DEFAULT auth.uid(),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT conversations_kind_valid CHECK (kind IN ('community','direct')),
+  CONSTRAINT conversations_category_valid CHECK (category IN ('general','community','help','business','events')),
+  CONSTRAINT conversations_title_length CHECK (char_length(title) <= 100),
+  CONSTRAINT conversations_shape_valid CHECK ((kind = 'community' AND community_id IS NOT NULL AND char_length(btrim(title)) >= 2) OR (kind = 'direct' AND community_id IS NULL))
+);
+GRANT SELECT ON public.conversations TO authenticated;
+GRANT ALL ON public.conversations TO service_role;
+
+CREATE TABLE public.conversation_members (
+  conversation_id uuid NOT NULL REFERENCES public.conversations(id) ON DELETE CASCADE,
+  user_id uuid NOT NULL DEFAULT auth.uid(),
+  joined_at timestamptz NOT NULL DEFAULT now(),
+  last_read_at timestamptz,
+  PRIMARY KEY (conversation_id, user_id)
+);
+GRANT SELECT, UPDATE (last_read_at) ON public.conversation_members TO authenticated;
+GRANT ALL ON public.conversation_members TO service_role;
+
+CREATE OR REPLACE FUNCTION public.is_conversation_member(_conversation uuid)
+RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
+  SELECT EXISTS (SELECT 1 FROM public.conversation_members WHERE conversation_id = _conversation AND user_id = auth.uid());
+$$;
+REVOKE ALL ON FUNCTION public.is_conversation_member(uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.is_conversation_member(uuid) TO authenticated;
+
+ALTER TABLE public.conversations ENABLE ROW LEVEL SECURITY;
+CREATE POLICY "members read conversations" ON public.conversations FOR SELECT TO authenticated USING (public.is_conversation_member(id) OR public.is_mod());
+ALTER TABLE public.conversation_members ENABLE ROW LEVEL SECURITY;
+CREATE POLICY "members read conversation membership" ON public.conversation_members FOR SELECT TO authenticated USING (public.is_conversation_member(conversation_id) OR public.is_mod());
+CREATE POLICY "members update own read state" ON public.conversation_members FOR UPDATE TO authenticated USING (user_id = auth.uid()) WITH CHECK (user_id = auth.uid());
+
+CREATE OR REPLACE FUNCTION public.create_community_conversation(_name text, _category text)
+RETURNS uuid LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+DECLARE _id uuid; _community uuid;
+BEGIN
+  SELECT community_id INTO _community FROM public.profiles WHERE id = auth.uid();
+  IF _community IS NULL OR NOT public.is_member(_community) THEN RAISE EXCEPTION 'Join this community first'; END IF;
+  IF char_length(btrim(_name)) < 2 OR char_length(_name) > 100 THEN RAISE EXCEPTION 'Group name must be 2 to 100 characters'; END IF;
+  IF _category NOT IN ('general','community','help','business','events') THEN RAISE EXCEPTION 'Invalid group category'; END IF;
+  INSERT INTO public.conversations (community_id, kind, title, category) VALUES (_community, 'community', btrim(_name), _category) RETURNING id INTO _id;
+  INSERT INTO public.conversation_members (conversation_id, user_id) VALUES (_id, auth.uid());
+  RETURN _id;
+END;
+$$;
+REVOKE ALL ON FUNCTION public.create_community_conversation(text,text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.create_community_conversation(text,text) TO authenticated;
+
+CREATE OR REPLACE FUNCTION public.join_community_conversation(_conversation uuid)
+RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+DECLARE _community uuid;
+BEGIN
+  SELECT community_id INTO _community FROM public.conversations WHERE id = _conversation AND kind = 'community';
+  IF _community IS NULL OR NOT public.is_member(_community) THEN RAISE EXCEPTION 'This group is not available to you'; END IF;
+  INSERT INTO public.conversation_members (conversation_id, user_id) VALUES (_conversation, auth.uid()) ON CONFLICT DO NOTHING;
+END;
+$$;
+REVOKE ALL ON FUNCTION public.join_community_conversation(uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.join_community_conversation(uuid) TO authenticated;
+
+CREATE TABLE public.user_blocks (
+  blocker_id uuid NOT NULL DEFAULT auth.uid(),
+  blocked_id uuid NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (blocker_id, blocked_id),
+  CONSTRAINT user_blocks_not_self CHECK (blocker_id <> blocked_id)
+);
+GRANT SELECT, INSERT, DELETE ON public.user_blocks TO authenticated;
+GRANT ALL ON public.user_blocks TO service_role;
+ALTER TABLE public.user_blocks ENABLE ROW LEVEL SECURITY;
+CREATE POLICY "read own blocks" ON public.user_blocks FOR SELECT TO authenticated USING (blocker_id = auth.uid());
+CREATE POLICY "block another user" ON public.user_blocks FOR INSERT TO authenticated WITH CHECK (blocker_id = auth.uid());
+CREATE POLICY "remove own block" ON public.user_blocks FOR DELETE TO authenticated USING (blocker_id = auth.uid());
+
+CREATE OR REPLACE FUNCTION public.create_direct_conversation(_other uuid)
+RETURNS uuid LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+DECLARE _id uuid;
+BEGIN
+  IF _other = auth.uid() THEN RAISE EXCEPTION 'Choose another neighbour'; END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM public.memberships mine JOIN public.memberships theirs ON theirs.community_id = mine.community_id
+    WHERE mine.user_id = auth.uid() AND theirs.user_id = _other
+  ) THEN RAISE EXCEPTION 'Personal messages require a shared community'; END IF;
+  IF EXISTS (
+    SELECT 1 FROM public.user_blocks WHERE (blocker_id = auth.uid() AND blocked_id = _other) OR (blocker_id = _other AND blocked_id = auth.uid())
+  ) THEN RAISE EXCEPTION 'Personal messages are unavailable between these accounts'; END IF;
+  SELECT c.id INTO _id FROM public.conversations c
+    JOIN public.conversation_members mine ON mine.conversation_id = c.id AND mine.user_id = auth.uid()
+    JOIN public.conversation_members theirs ON theirs.conversation_id = c.id AND theirs.user_id = _other
+    WHERE c.kind = 'direct' LIMIT 1;
+  IF _id IS NOT NULL THEN RETURN _id; END IF;
+  INSERT INTO public.conversations (kind, title) VALUES ('direct', '') RETURNING id INTO _id;
+  INSERT INTO public.conversation_members (conversation_id, user_id) VALUES (_id, auth.uid()), (_id, _other);
+  RETURN _id;
+END;
+$$;
+REVOKE ALL ON FUNCTION public.create_direct_conversation(uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.create_direct_conversation(uuid) TO authenticated;
+
+CREATE OR REPLACE FUNCTION public.can_send_message(_conversation uuid)
+RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
+  SELECT EXISTS (
+    SELECT 1 FROM public.conversations c
+    JOIN public.conversation_members mine ON mine.conversation_id = c.id AND mine.user_id = auth.uid()
+    WHERE c.id = _conversation AND (
+      (c.kind = 'community' AND public.is_member(c.community_id))
+      OR (c.kind = 'direct' AND NOT EXISTS (
+        SELECT 1 FROM public.conversation_members other
+        JOIN public.user_blocks b ON (b.blocker_id = auth.uid() AND b.blocked_id = other.user_id) OR (b.blocker_id = other.user_id AND b.blocked_id = auth.uid())
+        WHERE other.conversation_id = c.id AND other.user_id <> auth.uid()
+      ))
+    )
+  );
+$$;
+REVOKE ALL ON FUNCTION public.can_send_message(uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.can_send_message(uuid) TO authenticated;
+
+CREATE TABLE public.messages (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  conversation_id uuid NOT NULL REFERENCES public.conversations(id) ON DELETE CASCADE,
+  sender_id uuid NOT NULL DEFAULT auth.uid(),
+  body text NOT NULL DEFAULT '',
+  reply_to uuid REFERENCES public.messages(id) ON DELETE SET NULL,
+  attachment_path text,
+  attachment_kind text,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT messages_body_length CHECK (char_length(body) <= 4000),
+  CONSTRAINT messages_content_present CHECK (char_length(btrim(body)) > 0 OR attachment_path IS NOT NULL),
+  CONSTRAINT messages_attachment_valid CHECK ((attachment_path IS NULL AND attachment_kind IS NULL) OR (attachment_path IS NOT NULL AND attachment_kind IN ('image','voice')))
+);
+GRANT SELECT, INSERT, DELETE ON public.messages TO authenticated;
+GRANT ALL ON public.messages TO service_role;
+ALTER TABLE public.messages ENABLE ROW LEVEL SECURITY;
+CREATE POLICY "members read messages" ON public.messages FOR SELECT TO authenticated USING (public.is_conversation_member(conversation_id) OR public.is_mod());
+CREATE POLICY "members send messages" ON public.messages FOR INSERT TO authenticated WITH CHECK (sender_id = auth.uid() AND public.can_send_message(conversation_id));
+CREATE POLICY "senders delete messages" ON public.messages FOR DELETE TO authenticated USING (sender_id = auth.uid() OR public.is_mod());
+
+CREATE TABLE public.message_reactions (
+  message_id uuid NOT NULL REFERENCES public.messages(id) ON DELETE CASCADE,
+  user_id uuid NOT NULL DEFAULT auth.uid(),
+  reaction text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (message_id, user_id, reaction),
+  CONSTRAINT message_reactions_valid CHECK (reaction IN ('👍','❤️','😂','😮','🙏'))
+);
+GRANT SELECT, INSERT, DELETE ON public.message_reactions TO authenticated;
+GRANT ALL ON public.message_reactions TO service_role;
+ALTER TABLE public.message_reactions ENABLE ROW LEVEL SECURITY;
+CREATE POLICY "members read message reactions" ON public.message_reactions FOR SELECT TO authenticated USING (EXISTS (SELECT 1 FROM public.messages m WHERE m.id = message_id));
+CREATE POLICY "members react to messages" ON public.message_reactions FOR INSERT TO authenticated WITH CHECK (user_id = auth.uid() AND EXISTS (SELECT 1 FROM public.messages m WHERE m.id = message_id));
+CREATE POLICY "remove own message reactions" ON public.message_reactions FOR DELETE TO authenticated USING (user_id = auth.uid());
+
+CREATE TABLE public.message_reports (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  message_id uuid NOT NULL REFERENCES public.messages(id) ON DELETE CASCADE,
+  reporter_id uuid NOT NULL DEFAULT auth.uid(),
+  reason text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (message_id, reporter_id),
+  CONSTRAINT message_reports_reason_length CHECK (char_length(btrim(reason)) BETWEEN 2 AND 500)
+);
+GRANT SELECT, INSERT ON public.message_reports TO authenticated;
+GRANT ALL ON public.message_reports TO service_role;
+ALTER TABLE public.message_reports ENABLE ROW LEVEL SECURITY;
+CREATE POLICY "read own message reports" ON public.message_reports FOR SELECT TO authenticated USING (reporter_id = auth.uid() OR public.is_mod());
+CREATE POLICY "members report messages" ON public.message_reports FOR INSERT TO authenticated WITH CHECK (reporter_id = auth.uid() AND EXISTS (SELECT 1 FROM public.messages m WHERE m.id = message_id));
+
+CREATE POLICY "members read chat media" ON storage.objects FOR SELECT TO authenticated USING (bucket_id = 'chat-media' AND public.is_conversation_member(((storage.foldername(name))[1])::uuid));
+CREATE POLICY "members upload chat media" ON storage.objects FOR INSERT TO authenticated WITH CHECK (bucket_id = 'chat-media' AND public.can_send_message(((storage.foldername(name))[1])::uuid));
+CREATE POLICY "senders delete chat media" ON storage.objects FOR DELETE TO authenticated USING (bucket_id = 'chat-media' AND owner_id = auth.uid()::text);
+
+-- Supabase creates the supabase_realtime publication; a plain Postgres does not.
+do $$
+begin
+  if exists (select 1 from pg_publication where pubname = 'supabase_realtime') then
+    alter publication supabase_realtime add table public.messages;
+    alter publication supabase_realtime add table public.message_reactions;
+  end if;
+end $$;
+
+DROP POLICY "members read conversations" ON public.conversations;
+CREATE POLICY "members read conversations" ON public.conversations FOR SELECT TO authenticated USING (
+  public.is_conversation_member(id)
+  OR (kind = 'community' AND public.is_member(community_id))
+  OR public.is_mod()
+);
+
+CREATE OR REPLACE FUNCTION public.search_neighbours(_query text)
+RETURNS TABLE (id uuid, display_name text)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
+  SELECT p.id, p.display_name
+  FROM public.memberships mine
+  JOIN public.memberships theirs ON theirs.community_id = mine.community_id
+  JOIN public.profiles p ON p.id = theirs.user_id
+  WHERE mine.user_id = auth.uid()
+    AND theirs.user_id <> auth.uid()
+    AND char_length(btrim(_query)) >= 2
+    AND p.display_name ILIKE '%' || btrim(_query) || '%'
+    AND NOT EXISTS (
+      SELECT 1 FROM public.user_blocks b
+      WHERE (b.blocker_id = auth.uid() AND b.blocked_id = p.id) OR (b.blocker_id = p.id AND b.blocked_id = auth.uid())
+    )
+  GROUP BY p.id, p.display_name
+  ORDER BY p.display_name
+  LIMIT 20;
+$$;
+REVOKE ALL ON FUNCTION public.search_neighbours(text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.search_neighbours(text) TO authenticated;
+
+CREATE OR REPLACE FUNCTION public.validate_message_reply()
+RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+BEGIN
+  IF NEW.reply_to IS NOT NULL AND NOT EXISTS (
+    SELECT 1 FROM public.messages WHERE id = NEW.reply_to AND conversation_id = NEW.conversation_id
+  ) THEN
+    RAISE EXCEPTION 'Reply must belong to the same conversation';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+CREATE TRIGGER messages_validate_reply BEFORE INSERT ON public.messages FOR EACH ROW EXECUTE FUNCTION public.validate_message_reply();
+
+ALTER TABLE public.community_places
+  ADD COLUMN photo_path text,
+  ADD COLUMN hours text NOT NULL DEFAULT '',
+  ADD COLUMN phone text NOT NULL DEFAULT '';
+ALTER TABLE public.community_places DROP CONSTRAINT community_places_category_valid;
+ALTER TABLE public.community_places ADD CONSTRAINT community_places_category_valid CHECK (category IN ('business','shop','service','restaurant','pharmacy','school','market','public_place','event','atm','hospital','petrol','mama_put','church','mosque'));
+ALTER TABLE public.community_places ADD CONSTRAINT community_places_hours_length CHECK (char_length(hours) <= 160);
+ALTER TABLE public.community_places ADD CONSTRAINT community_places_phone_length CHECK (char_length(phone) <= 30);
+
+ALTER TABLE public.posts ADD COLUMN issue_type text;
+ALTER TABLE public.posts ADD CONSTRAINT posts_issue_type_valid CHECK (issue_type IS NULL OR issue_type IN ('free','slow','heavy','blocked','checkpoint','accident','flood','road_blocked'));
+
+CREATE POLICY "members read place photos" ON storage.objects FOR SELECT TO authenticated USING (bucket_id = 'place-photos' AND public.is_member(((storage.foldername(name))[1])::uuid));
+CREATE POLICY "members upload place photos" ON storage.objects FOR INSERT TO authenticated WITH CHECK (bucket_id = 'place-photos' AND public.is_member(((storage.foldername(name))[1])::uuid));
+CREATE POLICY "owners delete place photos" ON storage.objects FOR DELETE TO authenticated USING (bucket_id = 'place-photos' AND owner_id = auth.uid()::text);
+
+CREATE OR REPLACE FUNCTION public.report_map_issue(_issue_type text, _body text, _latitude double precision, _longitude double precision, _location_label text)
+RETURNS uuid LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+DECLARE _community uuid; _post uuid; _conversation uuid; _category text; _title text;
+BEGIN
+  SELECT community_id INTO _community FROM public.profiles WHERE id = auth.uid();
+  IF _community IS NULL OR NOT public.is_member(_community) THEN RAISE EXCEPTION 'Join a community first'; END IF;
+  IF _issue_type NOT IN ('free','slow','heavy','blocked','checkpoint','accident','flood','road_blocked') THEN RAISE EXCEPTION 'Invalid issue type'; END IF;
+  IF _latitude NOT BETWEEN -90 AND 90 OR _longitude NOT BETWEEN -180 AND 180 THEN RAISE EXCEPTION 'Invalid location'; END IF;
+  IF char_length(btrim(_body)) < 2 OR char_length(_body) > 1000 THEN RAISE EXCEPTION 'Description must be 2 to 1000 characters'; END IF;
+  IF char_length(btrim(_location_label)) < 2 OR char_length(_location_label) > 160 THEN RAISE EXCEPTION 'Invalid public location label'; END IF;
+  _category := CASE WHEN _issue_type = 'flood' THEN 'flood' WHEN _issue_type IN ('blocked','road_blocked') THEN 'road' ELSE 'traffic' END;
+  _title := CASE _issue_type WHEN 'free' THEN 'Traffic free' WHEN 'slow' THEN 'Slow traffic' WHEN 'heavy' THEN 'Heavy traffic' WHEN 'blocked' THEN 'Road blocked' WHEN 'checkpoint' THEN 'Checkpoint' WHEN 'accident' THEN 'Accident' WHEN 'flood' THEN 'Flood' ELSE 'Road blocked' END;
+  INSERT INTO public.posts (community_id, author_id, category, body, latitude, longitude, location_label, issue_type)
+    VALUES (_community, auth.uid(), _category, _title || ': ' || btrim(_body), _latitude, _longitude, btrim(_location_label), _issue_type) RETURNING id INTO _post;
+  SELECT id INTO _conversation FROM public.conversations WHERE community_id = _community AND kind = 'community' AND title = 'Community alerts' LIMIT 1;
+  IF _conversation IS NULL THEN
+    INSERT INTO public.conversations (community_id, kind, title, category) VALUES (_community, 'community', 'Community alerts', 'community') RETURNING id INTO _conversation;
+  END IF;
+  INSERT INTO public.conversation_members (conversation_id, user_id) SELECT _conversation, user_id FROM public.memberships WHERE community_id = _community ON CONFLICT DO NOTHING;
+  INSERT INTO public.messages (conversation_id, sender_id, body) VALUES (_conversation, auth.uid(), _title || ': ' || btrim(_body) || ' — approximate area: ' || btrim(_location_label));
+  RETURN _post;
+END;
+$$;
+REVOKE ALL ON FUNCTION public.report_map_issue(text,text,double precision,double precision,text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.report_map_issue(text,text,double precision,double precision,text) TO authenticated;
+
+-- MY STREET — completes the feature set on top of 0000-0003.
+-- Every table is protected by row level security. Private business records
+-- (stock, invoices, receipts, reports) are never readable by other accounts.
+-- Public catalogue and shared document access go through SECURITY DEFINER
+-- functions that return only the fields the owner chose to publish.
+
+/* ------------------------------------------------------------------ */
+/* 1. Profiles: usernames, privacy, verification state                 */
+/* ------------------------------------------------------------------ */
+alter table public.profiles
+  add column username text,
+  add column avatar_path text,
+  add column bio text not null default '',
+  add column phone text,
+  add column phone_verified boolean not null default false,
+  add column address_verified boolean not null default false,
+  add column identity_verified boolean not null default false,
+  add column nearby_opt_in boolean not null default false,
+  add column allow_dm boolean not null default true,
+  add column phone_public boolean not null default false,
+  add column birth_year integer,
+  add column username_changed_at timestamptz;
+
+update public.profiles
+  set username = 'user_' || substr(replace(id::text, '-', ''), 1, 10)
+  where username is null;
+
+alter table public.profiles alter column username set not null;
+alter table public.profiles
+  add constraint profiles_username_format check (username ~ '^[a-z0-9_]{3,20}$'),
+  add constraint profiles_bio_length check (char_length(bio) <= 280),
+  add constraint profiles_birth_year_valid check (birth_year is null or birth_year between 1900 and extract(year from now())::integer);
+create unique index profiles_username_key on public.profiles (username);
+
+-- 'unverified' instead of a guessed age: unknown age is treated as a minor.
+create or replace function public.is_adult(_user uuid)
+returns boolean language sql stable security definer set search_path = public as $$
+  select coalesce((select birth_year is not null and birth_year <= extract(year from now())::integer - 18
+                   from public.profiles where id = _user), false);
+$$;
+revoke all on function public.is_adult(uuid) from public;
+grant execute on function public.is_adult(uuid) to authenticated;
+
+create or replace function public.username_available(_username text)
+returns boolean language sql stable security definer set search_path = public as $$
+  select btrim(_username) ~ '^[a-z0-9_]{3,20}$'
+     and not exists (select 1 from public.profiles where username = btrim(_username));
+$$;
+revoke all on function public.username_available(text) from public;
+grant execute on function public.username_available(text) to authenticated;
+
+create or replace function public.claim_username(_username text)
+returns text language plpgsql security definer set search_path = public as $$
+declare _clean text := lower(btrim(_username));
+begin
+  if _clean !~ '^[a-z0-9_]{3,20}$' then
+    raise exception 'Username must be 3-20 letters, numbers or underscores';
+  end if;
+  if exists (select 1 from public.profiles where username = _clean and id <> auth.uid()) then
+    raise exception 'That username is already taken';
+  end if;
+  if exists (select 1 from public.profiles where id = auth.uid() and username_changed_at > now() - interval '30 days') then
+    raise exception 'You can change your username once every 30 days';
+  end if;
+  update public.profiles set username = _clean, username_changed_at = now() where id = auth.uid();
+  return _clean;
+end $$;
+revoke all on function public.claim_username(text) from public;
+grant execute on function public.claim_username(text) to authenticated;
+
+create or replace function public.handle_new_user() returns trigger language plpgsql security definer set search_path = public as $$
+begin
+  insert into public.profiles (id, display_name, username)
+  values (
+    new.id,
+    left(coalesce(new.raw_user_meta_data->>'display_name', new.raw_user_meta_data->>'full_name', split_part(new.email, '@', 1), ''), 40),
+    'user_' || substr(replace(new.id::text, '-', ''), 1, 10)
+  )
+  on conflict do nothing;
+  return new;
+end $$;
+
+/* ------------------------------------------------------------------ */
+/* 2. Community follows (read the streets you care about)              */
+/* ------------------------------------------------------------------ */
+create table public.community_follows (
+  user_id uuid not null default auth.uid(),
+  community_id uuid not null references public.communities(id) on delete cascade,
+  created_at timestamptz not null default now(),
+  primary key (user_id, community_id)
+);
+grant select, insert, delete on public.community_follows to authenticated;
+grant all on public.community_follows to service_role;
+alter table public.community_follows enable row level security;
+create policy "own follows" on public.community_follows for select to authenticated using (user_id = auth.uid());
+create policy "follow a community" on public.community_follows for insert to authenticated with check (user_id = auth.uid());
+create policy "unfollow a community" on public.community_follows for delete to authenticated using (user_id = auth.uid());
+
+create policy "followers read posts" on public.posts for select to authenticated using (
+  not hidden and exists (
+    select 1 from public.community_follows f
+    where f.user_id = auth.uid() and f.community_id = posts.community_id
+  )
+);
+
+create policy "followers read places" on public.community_places for select to authenticated using (
+  exists (
+    select 1 from public.community_follows f
+    where f.user_id = auth.uid() and f.community_id = community_places.community_id
+  )
+);
+
+/* ------------------------------------------------------------------ */
+/* 3. Posts: images, edits                                             */
+/* ------------------------------------------------------------------ */
+alter table public.posts
+  add column media_path text,
+  add column edited_at timestamptz;
+
+create policy "authors edit own posts" on public.posts for update to authenticated
+  using (author_id = auth.uid()) with check (author_id = auth.uid());
+
+create or replace function public.guard_post_edit() returns trigger
+language plpgsql security definer set search_path = public as $$
+begin
+  if not public.is_mod() then
+    new.hidden := old.hidden;
+    new.community_id := old.community_id;
+    new.author_id := old.author_id;
+  end if;
+  if new.body is distinct from old.body or new.media_path is distinct from old.media_path then
+    new.edited_at := now();
+  end if;
+  return new;
+end $$;
+create trigger posts_guard_edit before update on public.posts
+  for each row execute function public.guard_post_edit();
+
+insert into storage.buckets (id, name, public) values ('post-media', 'post-media', false)
+  on conflict (id) do nothing;
+create policy "members read post media" on storage.objects for select to authenticated
+  using (bucket_id = 'post-media' and public.is_member(((storage.foldername(name))[1])::uuid));
+create policy "members upload post media" on storage.objects for insert to authenticated
+  with check (bucket_id = 'post-media' and public.is_member(((storage.foldername(name))[1])::uuid));
+create policy "authors delete post media" on storage.objects for delete to authenticated
+  using (bucket_id = 'post-media' and owner_id = auth.uid()::text);
+
+/* ------------------------------------------------------------------ */
+/* 4. Businesses and the business toolkit                              */
+/* ------------------------------------------------------------------ */
+create table public.businesses (
+  id uuid primary key default gen_random_uuid(),
+  owner_id uuid not null default auth.uid() references public.profiles(id) on delete cascade,
+  name text not null,
+  category text not null default 'business',
+  description text not null default '',
+  phone text not null default '',
+  email text not null default '',
+  address_label text not null default '',
+  latitude double precision,
+  longitude double precision,
+  hours text not null default '',
+  logo_path text,
+  cover_path text,
+  currency text not null default 'NGN',
+  is_listed boolean not null default false,
+  catalogue_published boolean not null default false,
+  verification_status text not null default 'unverified',
+  verified_at timestamptz,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  constraint businesses_name_length check (char_length(btrim(name)) between 2 and 100),
+  constraint businesses_description_length check (char_length(description) <= 2000),
+  constraint businesses_category_valid check (category in ('business','shop','service','restaurant','pharmacy','school','market','public_place','event','atm','hospital','petrol','mama_put','church','mosque')),
+  constraint businesses_verification_valid check (verification_status in ('unverified','pending','verified','rejected')),
+  constraint businesses_coordinates_valid check (
+    (latitude is null and longitude is null)
+    or (latitude is not null and longitude is not null and latitude between -90 and 90 and longitude between -180 and 180)
+  ),
+  constraint businesses_phone_length check (char_length(phone) <= 30),
+  constraint businesses_hours_length check (char_length(hours) <= 160)
+);
+create index businesses_owner on public.businesses (owner_id);
+create index businesses_listed on public.businesses (is_listed) where is_listed;
+grant select, insert, update, delete on public.businesses to authenticated;
+grant all on public.businesses to service_role;
+alter table public.businesses enable row level security;
+
+create or replace function public.is_business_owner(_business uuid)
+returns boolean language sql stable security definer set search_path = public as $$
+  select exists (select 1 from public.businesses where id = _business and owner_id = auth.uid());
+$$;
+revoke all on function public.is_business_owner(uuid) from public;
+grant execute on function public.is_business_owner(uuid) to authenticated;
+
+create policy "owners read their business" on public.businesses for select to authenticated
+  using (owner_id = auth.uid() or public.is_mod());
+create policy "published businesses are public" on public.businesses for select to authenticated
+  using (is_listed and verification_status = 'verified');
+create policy "owners create their business" on public.businesses for insert to authenticated
+  with check (owner_id = auth.uid() and verification_status in ('unverified','pending'));
+create policy "owners update their business" on public.businesses for update to authenticated
+  using (owner_id = auth.uid() or public.is_mod())
+  with check (owner_id = auth.uid() or public.is_mod());
+create policy "owners delete their business" on public.businesses for delete to authenticated
+  using (owner_id = auth.uid());
+
+create or replace function public.guard_business_flags() returns trigger
+language plpgsql security definer set search_path = public as $$
+begin
+  if not public.is_mod() then
+    new.verification_status := old.verification_status;
+    new.verified_at := old.verified_at;
+    new.owner_id := old.owner_id;
+    if old.verification_status <> 'verified' then
+      new.is_listed := false;
+    end if;
+  end if;
+  new.updated_at := now();
+  return new;
+end $$;
+create trigger businesses_guard_flags before update on public.businesses
+  for each row execute function public.guard_business_flags();
+
+create table public.business_products (
+  id uuid primary key default gen_random_uuid(),
+  business_id uuid not null references public.businesses(id) on delete cascade,
+  name text not null,
+  sku text not null default '',
+  barcode text not null default '',
+  category text not null default '',
+  description text not null default '',
+  price numeric(12,2) not null default 0,
+  cost_price numeric(12,2),
+  discount numeric(12,2) not null default 0,
+  stock integer not null default 0,
+  low_stock_threshold integer not null default 0,
+  variants text not null default '',
+  image_path text,
+  published boolean not null default false,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  constraint business_products_name_length check (char_length(btrim(name)) between 1 and 120),
+  constraint business_products_amounts check (price >= 0 and (cost_price is null or cost_price >= 0) and discount >= 0),
+  constraint business_products_stock check (stock >= 0 and low_stock_threshold >= 0),
+  constraint business_products_description_length check (char_length(description) <= 2000)
+);
+create index business_products_business on public.business_products (business_id, name);
+create index business_products_barcode on public.business_products (business_id, barcode);
+grant select, insert, update, delete on public.business_products to authenticated;
+grant all on public.business_products to service_role;
+alter table public.business_products enable row level security;
+create policy "owners manage products" on public.business_products for select to authenticated using (public.is_business_owner(business_id) or public.is_mod());
+create policy "owners add products" on public.business_products for insert to authenticated with check (public.is_business_owner(business_id));
+create policy "owners edit products" on public.business_products for update to authenticated using (public.is_business_owner(business_id)) with check (public.is_business_owner(business_id));
+create policy "owners remove products" on public.business_products for delete to authenticated using (public.is_business_owner(business_id));
+
+create table public.inventory_movements (
+  id uuid primary key default gen_random_uuid(),
+  business_id uuid not null references public.businesses(id) on delete cascade,
+  product_id uuid not null references public.business_products(id) on delete cascade,
+  delta integer not null,
+  reason text not null default 'adjustment',
+  note text not null default '',
+  created_by uuid not null default auth.uid(),
+  created_at timestamptz not null default now(),
+  constraint inventory_movements_reason_valid check (reason in ('received','sold','adjustment','return','initial')),
+  constraint inventory_movements_delta_nonzero check (delta <> 0)
+);
+create index inventory_movements_product on public.inventory_movements (product_id, created_at desc);
+grant select, insert on public.inventory_movements to authenticated;
+grant all on public.inventory_movements to service_role;
+alter table public.inventory_movements enable row level security;
+create policy "owners read stock history" on public.inventory_movements for select to authenticated using (public.is_business_owner(business_id) or public.is_mod());
+create policy "owners record stock" on public.inventory_movements for insert to authenticated with check (public.is_business_owner(business_id) and created_by = auth.uid());
+
+create or replace function public.adjust_stock(_product uuid, _delta integer, _reason text, _note text default '')
+returns integer language plpgsql security definer set search_path = public as $$
+declare _business uuid; _stock integer;
+begin
+  select business_id into _business from public.business_products where id = _product;
+  if _business is null or not public.is_business_owner(_business) then
+    raise exception 'You do not manage this product';
+  end if;
+  -- 'initial' is what the product editor sends for opening stock.
+  if _reason not in ('received','sold','adjustment','return','initial') then
+    raise exception 'Invalid stock reason';
+  end if;
+  if _delta = 0 then
+    raise exception 'Enter a quantity';
+  end if;
+  update public.business_products
+    set stock = greatest(0, stock + _delta), updated_at = now()
+    where id = _product
+    returning stock into _stock;
+  insert into public.inventory_movements (business_id, product_id, delta, reason, note)
+    values (_business, _product, _delta, _reason, left(coalesce(_note, ''), 200));
+  return _stock;
+end $$;
+revoke all on function public.adjust_stock(uuid, integer, text, text) from public;
+grant execute on function public.adjust_stock(uuid, integer, text, text) to authenticated;
+
+create table public.sales (
+  id uuid primary key default gen_random_uuid(),
+  business_id uuid not null references public.businesses(id) on delete cascade,
+  receipt_number text not null,
+  subtotal numeric(12,2) not null default 0,
+  discount numeric(12,2) not null default 0,
+  tax numeric(12,2) not null default 0,
+  total numeric(12,2) not null default 0,
+  paid numeric(12,2) not null default 0,
+  change_due numeric(12,2) not null default 0,
+  payment_method text not null default 'cash',
+  customer_name text not null default '',
+  customer_phone text not null default '',
+  created_by uuid not null default auth.uid(),
+  created_at timestamptz not null default now(),
+  constraint sales_amounts check (subtotal >= 0 and discount >= 0 and tax >= 0 and total >= 0 and paid >= 0 and change_due >= 0),
+  constraint sales_payment_method_valid check (payment_method in ('cash','transfer','card','pos','other')),
+  unique (business_id, receipt_number)
+);
+create index sales_business_created on public.sales (business_id, created_at desc);
+grant select, insert, delete on public.sales to authenticated;
+grant all on public.sales to service_role;
+alter table public.sales enable row level security;
+create policy "owners read sales" on public.sales for select to authenticated using (public.is_business_owner(business_id));
+create policy "owners record sales" on public.sales for insert to authenticated with check (public.is_business_owner(business_id) and created_by = auth.uid());
+create policy "owners delete sales" on public.sales for delete to authenticated using (public.is_business_owner(business_id));
+
+create table public.sale_items (
+  id uuid primary key default gen_random_uuid(),
+  sale_id uuid not null references public.sales(id) on delete cascade,
+  product_id uuid references public.business_products(id) on delete set null,
+  name text not null,
+  quantity integer not null,
+  unit_price numeric(12,2) not null,
+  line_total numeric(12,2) not null,
+  constraint sale_items_quantity check (quantity > 0),
+  constraint sale_items_amounts check (unit_price >= 0 and line_total >= 0)
+);
+create index sale_items_sale on public.sale_items (sale_id);
+grant select, insert, delete on public.sale_items to authenticated;
+grant all on public.sale_items to service_role;
+alter table public.sale_items enable row level security;
+create policy "owners read sale items" on public.sale_items for select to authenticated
+  using (exists (select 1 from public.sales s where s.id = sale_id and public.is_business_owner(s.business_id)));
+create policy "owners add sale items" on public.sale_items for insert to authenticated
+  with check (exists (select 1 from public.sales s where s.id = sale_id and public.is_business_owner(s.business_id)));
+create policy "owners remove sale items" on public.sale_items for delete to authenticated
+  using (exists (select 1 from public.sales s where s.id = sale_id and public.is_business_owner(s.business_id)));
+
+create table public.invoices (
+  id uuid primary key default gen_random_uuid(),
+  business_id uuid not null references public.businesses(id) on delete cascade,
+  number text not null,
+  customer_name text not null default '',
+  customer_phone text not null default '',
+  customer_note text not null default '',
+  subtotal numeric(12,2) not null default 0,
+  discount numeric(12,2) not null default 0,
+  tax_rate numeric(5,2) not null default 0,
+  tax_amount numeric(12,2) not null default 0,
+  total numeric(12,2) not null default 0,
+  status text not null default 'draft',
+  note text not null default '',
+  due_date date,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  constraint invoices_status_valid check (status in ('draft','sent','paid','void')),
+  constraint invoices_amounts check (subtotal >= 0 and discount >= 0 and tax_amount >= 0 and total >= 0 and tax_rate >= 0 and tax_rate <= 100),
+  unique (business_id, number)
+);
+create index invoices_business_created on public.invoices (business_id, created_at desc);
+grant select, insert, update, delete on public.invoices to authenticated;
+grant all on public.invoices to service_role;
+alter table public.invoices enable row level security;
+create policy "owners read invoices" on public.invoices for select to authenticated using (public.is_business_owner(business_id));
+create policy "owners create invoices" on public.invoices for insert to authenticated with check (public.is_business_owner(business_id));
+create policy "owners update invoices" on public.invoices for update to authenticated using (public.is_business_owner(business_id)) with check (public.is_business_owner(business_id));
+create policy "owners delete invoices" on public.invoices for delete to authenticated using (public.is_business_owner(business_id));
+
+create table public.invoice_items (
+  id uuid primary key default gen_random_uuid(),
+  invoice_id uuid not null references public.invoices(id) on delete cascade,
+  product_id uuid references public.business_products(id) on delete set null,
+  description text not null,
+  quantity numeric(12,2) not null default 1,
+  unit_price numeric(12,2) not null default 0,
+  line_total numeric(12,2) not null default 0,
+  constraint invoice_items_quantity check (quantity > 0),
+  constraint invoice_items_amounts check (unit_price >= 0 and line_total >= 0)
+);
+create index invoice_items_invoice on public.invoice_items (invoice_id);
+grant select, insert, update, delete on public.invoice_items to authenticated;
+grant all on public.invoice_items to service_role;
+alter table public.invoice_items enable row level security;
+create policy "owners read invoice items" on public.invoice_items for select to authenticated
+  using (exists (select 1 from public.invoices i where i.id = invoice_id and public.is_business_owner(i.business_id)));
+create policy "owners write invoice items" on public.invoice_items for insert to authenticated
+  with check (exists (select 1 from public.invoices i where i.id = invoice_id and public.is_business_owner(i.business_id)));
+create policy "owners update invoice items" on public.invoice_items for update to authenticated
+  using (exists (select 1 from public.invoices i where i.id = invoice_id and public.is_business_owner(i.business_id)))
+  with check (exists (select 1 from public.invoices i where i.id = invoice_id and public.is_business_owner(i.business_id)));
+create policy "owners delete invoice items" on public.invoice_items for delete to authenticated
+  using (exists (select 1 from public.invoices i where i.id = invoice_id and public.is_business_owner(i.business_id)));
+
+create table public.share_links (
+  token uuid primary key default gen_random_uuid(),
+  business_id uuid not null references public.businesses(id) on delete cascade,
+  kind text not null,
+  ref_id uuid not null,
+  created_by uuid not null default auth.uid(),
+  revoked_at timestamptz,
+  created_at timestamptz not null default now(),
+  constraint share_links_kind_valid check (kind in ('invoice','receipt'))
+);
+grant select, insert, update, delete on public.share_links to authenticated;
+grant all on public.share_links to service_role;
+alter table public.share_links enable row level security;
+create policy "owners manage share links" on public.share_links for select to authenticated using (public.is_business_owner(business_id));
+create policy "owners create share links" on public.share_links for insert to authenticated with check (public.is_business_owner(business_id));
+create policy "owners revoke share links" on public.share_links for update to authenticated using (public.is_business_owner(business_id)) with check (public.is_business_owner(business_id));
+create policy "owners delete share links" on public.share_links for delete to authenticated using (public.is_business_owner(business_id));
+
+insert into storage.buckets (id, name, public) values ('business-media', 'business-media', false)
+  on conflict (id) do nothing;
+create policy "public reads listed business media" on storage.objects for select to authenticated
+  using (
+    bucket_id = 'business-media' and exists (
+      select 1 from public.businesses b
+      where b.id::text = (storage.foldername(name))[1] and b.is_listed and b.verification_status = 'verified'
+    )
+  );
+create policy "owners read business media" on storage.objects for select to authenticated
+  using (bucket_id = 'business-media' and public.is_business_owner(((storage.foldername(name))[1])::uuid));
+create policy "owners upload business media" on storage.objects for insert to authenticated
+  with check (bucket_id = 'business-media' and public.is_business_owner(((storage.foldername(name))[1])::uuid));
+create policy "owners delete business media" on storage.objects for delete to authenticated
+  using (bucket_id = 'business-media' and public.is_business_owner(((storage.foldername(name))[1])::uuid));
+
+/* Public catalogue: published products only, never stock or cost prices. */
+create or replace function public.public_catalogue(_business uuid)
+returns jsonb language plpgsql stable security definer set search_path = public as $$
+declare _result jsonb;
+begin
+  select jsonb_build_object(
+    'business', jsonb_build_object(
+      'id', b.id, 'name', b.name, 'category', b.category, 'description', b.description,
+      'phone', b.phone, 'email', b.email, 'address_label', b.address_label,
+      'hours', b.hours, 'logo_path', b.logo_path, 'currency', b.currency,
+      'verification_status', b.verification_status
+    ),
+    'products', coalesce((
+      select jsonb_agg(jsonb_build_object(
+        'id', p.id, 'name', p.name, 'category', p.category, 'description', p.description,
+        'price', p.price, 'discount', p.discount, 'image_path', p.image_path,
+        'sku', p.sku, 'variants', p.variants
+      ) order by p.name)
+      from public.business_products p
+      where p.business_id = b.id and p.published
+    ), '[]'::jsonb)
+  ) into _result
+  from public.businesses b
+  where b.id = _business and b.catalogue_published;
+  return _result;
+end $$;
+revoke all on function public.public_catalogue(uuid) from public;
+grant execute on function public.public_catalogue(uuid) to anon, authenticated;
+
+/* Shared invoices and receipts: reachable only with the owner's token. */
+create or replace function public.shared_document(_token uuid)
+returns jsonb language plpgsql stable security definer set search_path = public as $$
+declare _link public.share_links; _business public.businesses; _body jsonb;
+begin
+  select * into _link from public.share_links where token = _token and revoked_at is null;
+  -- share_links is keyed by token; it has no id column.
+  if _link.token is null then return null; end if;
+  select * into _business from public.businesses where id = _link.business_id;
+  if _link.kind = 'invoice' then
+    select jsonb_build_object(
+      'kind', 'invoice',
+      'business', jsonb_build_object('name', _business.name, 'phone', _business.phone, 'address_label', _business.address_label, 'currency', _business.currency),
+      'document', to_jsonb(i),
+      'items', coalesce((select jsonb_agg(to_jsonb(it) order by it.description) from public.invoice_items it where it.invoice_id = i.id), '[]'::jsonb)
+    ) into _body
+    from public.invoices i where i.id = _link.ref_id;
+  else
+    select jsonb_build_object(
+      'kind', 'receipt',
+      'business', jsonb_build_object('name', _business.name, 'phone', _business.phone, 'address_label', _business.address_label, 'currency', _business.currency),
+      'document', to_jsonb(s),
+      'items', coalesce((select jsonb_agg(to_jsonb(si) order by si.name) from public.sale_items si where si.sale_id = s.id), '[]'::jsonb)
+    ) into _body
+    from public.sales s where s.id = _link.ref_id;
+  end if;
+  return _body;
+end $$;
+revoke all on function public.shared_document(uuid) from public;
+grant execute on function public.shared_document(uuid) to anon, authenticated;
+
+/* ------------------------------------------------------------------ */
+/* 5. Verification: phone, address, identity, business                 */
+/* ------------------------------------------------------------------ */
+create table public.verification_requests (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null default auth.uid() references public.profiles(id) on delete cascade,
+  kind text not null,
+  business_id uuid references public.businesses(id) on delete set null,
+  reference text not null default '',
+  document_path text,
+  status text not null default 'pending',
+  reviewer_id uuid,
+  review_note text not null default '',
+  reviewed_at timestamptz,
+  created_at timestamptz not null default now(),
+  constraint verification_kind_valid check (kind in ('phone','address','identity','business')),
+  constraint verification_status_valid check (status in ('pending','approved','rejected')),
+  constraint verification_reference_length check (char_length(reference) <= 200)
+);
+create index verification_requests_status on public.verification_requests (status, created_at desc);
+grant select, insert on public.verification_requests to authenticated;
+grant update on public.verification_requests to authenticated;
+grant all on public.verification_requests to service_role;
+alter table public.verification_requests enable row level security;
+create policy "own verification requests" on public.verification_requests for select to authenticated
+  using (user_id = auth.uid() or public.is_mod());
+create policy "request verification" on public.verification_requests for insert to authenticated
+  with check (user_id = auth.uid() and status = 'pending' and reviewer_id is null);
+create policy "mods review verification" on public.verification_requests for update to authenticated
+  using (public.is_mod()) with check (public.is_mod());
+
+insert into storage.buckets (id, name, public) values ('verification', 'verification', false)
+  on conflict (id) do nothing;
+create policy "owners read verification files" on storage.objects for select to authenticated
+  using (bucket_id = 'verification' and ((storage.foldername(name))[1])::uuid = auth.uid());
+create policy "mods read verification files" on storage.objects for select to authenticated
+  using (bucket_id = 'verification' and public.is_mod());
+create policy "owners upload verification files" on storage.objects for insert to authenticated
+  with check (bucket_id = 'verification' and ((storage.foldername(name))[1])::uuid = auth.uid());
+create policy "owners delete verification files" on storage.objects for delete to authenticated
+  using (bucket_id = 'verification' and owner_id = auth.uid()::text);
+
+create or replace function public.review_verification(_request uuid, _approve boolean, _note text default '')
+returns void language plpgsql security definer set search_path = public as $$
+declare _req public.verification_requests;
+begin
+  if not public.is_mod() then raise exception 'Not allowed'; end if;
+  select * into _req from public.verification_requests where id = _request and status = 'pending';
+  if _req.id is null then raise exception 'This request is already reviewed'; end if;
+  update public.verification_requests
+    set status = case when _approve then 'approved' else 'rejected' end,
+        reviewer_id = auth.uid(), review_note = left(coalesce(_note, ''), 500), reviewed_at = now()
+    where id = _request;
+  if _approve then
+    if _req.kind = 'phone' then
+      update public.profiles set phone_verified = true where id = _req.user_id;
+    elsif _req.kind = 'address' then
+      update public.profiles set address_verified = true where id = _req.user_id;
+    elsif _req.kind = 'identity' then
+      update public.profiles set identity_verified = true where id = _req.user_id;
+    elsif _req.kind = 'business' and _req.business_id is not null then

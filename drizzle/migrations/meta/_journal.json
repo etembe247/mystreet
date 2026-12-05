@@ -1,0 +1,34 @@
+{
+  "version": "7",
+  "dialect": "postgresql",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "7",
+      "when": 1796045627100,
+      "tag": "0000_my_street_core",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1796052359132,
+      "tag": "0001_add_community_map_and_chat",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1796052381647,
+      "tag": "0002_secure_chat_discovery_and_replies",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1796052513130,
+      "tag": "0003_expand_etembe_map_features",
+      "breakpoints": true
+    }
+  ]
+}

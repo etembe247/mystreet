@@ -1,0 +1,22 @@
+name = "my-street-media"
+main = "src/index.ts"
+compatibility_date = "2026-12-03"
+workers_dev = true
+
+# Bytes for every private bucket live in one R2 bucket under
+# post-media/, chat-media/, business-media/, verification/ and place-photos/.
+[[r2_buckets]]
+binding = "MEDIA"
+bucket_name = "my-street-media"
+
+[vars]
+SUPABASE_URL = "https://hhszrluctovlpgmeywzw.supabase.co"
+# Add every origin that serves the app: local dev, preview and production.
+ALLOWED_ORIGINS = "http://localhost:5173,http://127.0.0.1:5173"
+MAX_UPLOAD_BYTES = "8388608"
+
+# Set these once, never commit them:
+#   wrangler secret put SUPABASE_ANON_KEY
+#   wrangler secret put SIGNING_SECRET
+# SUPABASE_ANON_KEY is the project's publishable key (safe for browsers); it is a
+# secret here only so it is not baked into the bundle.

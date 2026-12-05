@@ -1,0 +1,120 @@
+import{n as e}from"./index-CmxSfYmB.js";import{c as t,h as n,m as r,r as i,s as a,t as o,v as s,y as c}from"./ui-BWdH9vh0.js";var l=`id,name,type,state_name,lga_name,street_name,description,cover_url,created_by,status,members_count,community_id,created_at`,u=({BASE_URL:`/`,DEV:!1,MODE:`production`,PROD:!0,SSR:!1,TSS_DEV_SERVER:`false`,TSS_DEV_SSR_STYLES_BASEPATH:`/`,TSS_DEV_SSR_STYLES_ENABLED:`true`,TSS_DISABLE_CSRF_MIDDLEWARE_WARNING:`false`,TSS_INLINE_CSS_ENABLED:`false`,TSS_ROUTER_BASEPATH:``,TSS_SERVER_FN_BASE:`/_serverFn/`,VITE_ADMIN_EMAIL:`etembe247@gmail.com`,VITE_CLOUDINARY_CLOUD_NAME:`rvlff9bq`,VITE_CLOUDINARY_PRESET:`mystreet`,VITE_CLOUDINARY_UPLOAD_PRESET:`mystreet`,VITE_SUPABASE_ANON_KEY:`sb_publishable_Qqz95n2Q84g28AT2vNW1Gg_bvycqwP0`,VITE_SUPABASE_PROJECT_ID:`hhszrluctovlpgmeywzw`,VITE_SUPABASE_PUBLISHABLE_KEY:`sb_publishable_Qqz95n2Q84g28AT2vNW1Gg_bvycqwP0`,VITE_SUPABASE_URL:`https://dghssfhlbeycdjvusipb.supabase.co`}.VITE_ADMIN_EMAIL??``).trim().toLowerCase(),d={street:`Street`,lga:`LGA`,state:`State`,football:`Football`};function f(e){return e.type===`state`?e.state_name:e.type===`football`?e.state_name||`Nigeria`:e.lga_name?`${e.lga_name}, ${e.state_name}`:e.state_name}var p=e=>e.replace(/[\\%_]/g,` `).trim();function m(e,t){if(!e)return t;let n=(e.message??``).toLowerCase();return e.code===`23505`||n.includes(`groups_one_per_place`)||n.includes(`duplicate key`)?`This group already exists. Follow it instead.`:e.code===`42501`||n.includes(`row-level security`)||n.includes(`permission denied`)?`You are not allowed to do that.`:n.includes(`choose a state`)?`Choose a state from the official list.`:n.includes(`choose an lga`)?`Choose an LGA from the official list.`:n.includes(`street name`)?`Enter the street name.`:n.includes(`approved group`)?`That group is not approved yet.`:e.message||t}async function ee(){let{data:e,error:t}=await c.from(`states`).select(`id,name`).order(`name`);if(t)throw Error(`Could not load the states. Check your connection.`);return e??[]}async function te(e){if(!e)return[];let{data:t,error:n}=await c.from(`lgas`).select(`id,name,state_name`).eq(`state_name`,e).order(`name`);if(n)throw Error(`Could not load the LGAs for that state.`);return t??[]}async function h(e){let t=c.from(`groups`).select(l).eq(`type`,e.type).eq(`state_name`,e.state_name).in(`status`,[`pending`,`approved`]);t=t.eq(`lga_name`,e.type===`state`?``:e.lga_name??``);let n=(e.street_name??``).trim().replace(/\s+/g,` `);t=e.type===`street`?t.ilike(`street_name`,n):t.eq(`street_name`,``);let{data:r,error:i}=await t.limit(1).maybeSingle();return i?null:r??null}async function ne(e){let t=await h(e);if(t)return{group:null,existing:t,error:null};let{data:n,error:r}=await c.from(`groups`).insert({type:e.type,state_name:e.state_name,lga_name:e.type===`state`?``:e.lga_name,street_name:e.type===`street`?e.street_name.trim().replace(/\s+/g,` `):``,description:e.description.trim().slice(0,500),cover_url:e.cover_url,created_by:e.created_by,status:`pending`}).select(l).maybeSingle();return r?r.code===`23505`?{group:null,existing:await h(e),error:null}:{group:null,existing:null,error:m(r,`Could not create this group.`)}:{group:n,existing:null,error:null}}async function g(e={}){let t=c.from(`groups`).select(l).eq(`status`,`approved`);e.type&&e.type!==`all`&&(t=t.eq(`type`,e.type)),e.state&&(t=t.eq(`state_name`,e.state));let n=p(e.search??``).slice(0,60);n&&(t=t.ilike(`name`,`%${n}%`));let{data:r,error:i}=await t.order(`members_count`,{ascending:!1}).order(`created_at`,{ascending:!1}).limit(60);if(i)throw Error(`Could not load groups. Check your connection.`);return r??[]}async function _(){let{data:e,error:t}=await c.from(`group_follows`).select(`group_id`);if(t)return[];let n=(e??[]).map(e=>e.group_id);if(!n.length)return[];let{data:r}=await c.from(`groups`).select(l).in(`id`,n).order(`name`);return r??[]}async function v(){let{data:e,error:t}=await c.from(`groups`).select(l).eq(`status`,`pending`).order(`created_at`,{ascending:!0}).limit(100);return t?[]:e??[]}async function y(e){let{error:t}=await c.from(`group_follows`).insert({group_id:e});return t&&t.code!==`23505`?{error:m(t,`Could not follow this group.`)}:{error:null}}async function b(e){let{error:t}=await c.from(`group_follows`).delete().eq(`group_id`,e);return{error:t?m(t,`Could not unfollow this group.`):null}}async function x(e,t){let{data:n,error:r}=await c.from(`groups`).update({status:t}).eq(`id`,e).select(`id`);return r?{error:m(r,`Could not update this group.`)}:!n||n.length===0?{error:`Only group admins can approve groups.`}:{error:null}}async function S(){try{let{data:e,error:t}=await c.rpc(`is_group_admin`);return!t&&e===!0}catch{return!1}}async function C(e,t=20){let{data:n,error:r}=await c.from(`posts`).select(`id,author_id,body,media_path,likes_count,created_at`).eq(`group_id`,e).order(`created_at`,{ascending:!1}).limit(t);if(r)return[];let i=n??[],a=[...new Set(i.map(e=>e.author_id))];if(a.length){let{data:e}=await c.from(`profiles`).select(`id,display_name,username`).in(`id`,a),t=new Map((e??[]).map(e=>[e.id,e.display_name||e.username||`Neighbour`]));i.forEach(e=>{e.author=t.get(e.author_id)??`Neighbour`})}return i}var w=e=>{let t=Number(e);return Number.isFinite(t)?t:0},T=e=>`${w(e).toLocaleString(void 0,{maximumFractionDigits:2})} coins`,E={pending:`Holding`,available:`Available`,paid:`Paid`,zero:`No earnings`};function D(e){return`<div class="settings-card" id="groupEarnings" data-group-earnings="${a(e)}">
+    <div class="settings-title">Group earnings</div>
+    <div id="groupEarningsBody"><p class="tiny-note">Loading…</p></div>
+  </div>`}function O(e,t){let n=Array.isArray(e.missing)?e.missing:[],r=e.monetized===!0,i=e.fee_paid===!0,o=e.type===`football`||e.type===`state`,s=e.ok===!0,c=t.length?t.map(e=>`<div class="setting-row">
+            <div><strong>${a(T(w(e.amount)))}</strong><span>${a(e.period_type)} · ${a(e.period_start)} · ${w(e.visits).toLocaleString()} visits</span></div>
+            <span class="check-mark">${a(E[e.status]??e.status)}</span>
+          </div>`).join(``):`<p class="tiny-note">No earnings recorded yet. Visits from members who followed for more than a day count.</p>`;return`
+    <div class="setting-row"><div><strong>${a(T(w(e.today_earnings)))}</strong><span>Today</span></div>
+      <span class="check-mark">${r?`Monetized`:`Not monetized`}</span></div>
+    <div class="setting-row"><div><strong>${a(T(w(e.month_earnings)))}</strong><span>This month</span></div></div>
+    <div class="setting-row"><div><strong>${a(T(w(e.pending_earnings)))}</strong><span>In the three-day hold</span></div></div>
+    <div class="setting-row"><div><strong>${a(T(w(e.lifetime_earnings)))}</strong><span>Lifetime earnings</span></div></div>
+    <p class="tiny-note">${w(e.total_visits).toLocaleString()} lifetime visits · ${w(e.visits_this_month).toLocaleString()} this month · ${w(e.verified_business_count).toLocaleString()} verified businesses.</p>
+    ${s?``:`<p class="tiny-note">Still required before monetization: ${a(n.join(`, `)||`group requirements`)}.</p>`}
+    ${o&&!i?`<button class="button-secondary full-width" id="groupPayFee" type="button">Pay activation fee — 100 coins</button>`:``}
+    ${r?``:`<button class="button-primary full-width" id="groupActivate" type="button" style="margin-top:8px">Turn on group monetization</button>`}
+    <div class="settings-title" style="margin-top:16px">Earnings history</div>
+    ${c}`}async function k(e){if(!o(`groupEarningsBody`))return;let t=o(`groupPayFee`);t&&(t.onclick=async()=>{i(t,!0,`Paying…`);let{error:n}=await c.rpc(`pay_group_activation`,{_group:e});if(i(t,!1),n)return r(n.message);r(`Activation fee paid.`),await A(e)});let n=o(`groupActivate`);n&&(n.onclick=async()=>{i(n,!0,`Checking…`);let{data:t,error:a}=await c.rpc(`activate_group_monetization`,{_group:e});if(i(n,!1),a)return r(a.message);let o=t;if(!o?.ok)return r(o?.reason===`fee_required`?`Pay the 100-coin activation fee first.`:o?.reason===`already_active`?`Monetization is already on.`:`This group does not meet the requirements yet.`);r(`Group monetization is on.`),await A(e)})}async function A(e){let t=o(`groupEarningsBody`);if(!t)return;let{data:n,error:r}=await c.rpc(`group_dashboard`,{_group:e});if(r){t.innerHTML=`<p class="tiny-note">${a(r.message)}</p>`;return}let{data:i}=await c.from(`group_earnings`).select(`id,period_type,period_start,visits,amount,status`).eq(`group_id`,e).order(`period_start`,{ascending:!1}).limit(10);t.innerHTML=O(n??{},i??[]),await k(e)}var j={tab:`discover`,stateRows:[],lgas:[],groups:[],followed:[],pending:[],search:``,type:`all`,stateFilter:``,detail:null,detailPosts:[],media:new Map,admin:!1,envAdmin:!1,userId:``,createError:``,created:null,existing:null,busy:!1},re=[{id:`all`,label:`All`},{id:`state`,label:`State`},{id:`lga`,label:`LGA`},{id:`street`,label:`Street`}],M=e=>`${e} ${e===1?`follower`:`followers`}`;function N(e){return j.followed.some(t=>t.id===e)}function P(){let e=[[`discover`,`Discover`],[`following`,`Following (${j.followed.length})`],[`create`,`Create`]];return(j.admin||j.envAdmin)&&e.push([`requests`,j.pending.length?`Requests (${j.pending.length})`:`Requests`]),e.map(([e,t])=>`<button type="button" class="workspace-tab ${j.tab===e?`selected`:``}" data-group-tab="${e}">${a(t)}</button>`).join(``)}function F(e,t,n){return`<div class="biz-empty"><strong>${a(e)}</strong><p>${a(t)}</p>${n?`<button type="button" class="button-primary" data-group-tab="${n.tab}">${a(n.label)}</button>`:``}</div>`}function I(e){let t=N(e.id);return`<div class="community-row">
+    <span>
+      <strong>${a(e.name)}</strong>
+      <small>${a(d[e.type])} · ${a(f(e))} · ${a(M(e.members_count))}</small>
+    </span>
+    <button type="button" class="connect-button" data-group-open="${a(e.id)}">Open</button>
+    <button type="button" class="connect-button" data-group-follow="${a(e.id)}">${t?`Following`:`Follow`}</button>
+  </div>`}function L(){let e=j.stateRows.map(e=>`<option value="${a(e.name)}"${e.name===j.stateFilter?` selected`:``}>${a(e.name)}</option>`).join(``),t=j.groups.map(I).join(``);return`<div class="biz-search">
+      <input id="groupSearch" type="search" placeholder="Search groups" autocomplete="off" value="${a(j.search)}" aria-label="Search groups" />
+    </div>
+    <div class="discovery-tabs" id="groupTypeTabs">
+      ${re.map(e=>`<button type="button" class="discovery-tab ${j.type===e.id?`selected`:``}" data-group-type="${e.id}">${e.label}</button>`).join(``)}
+    </div>
+    <div class="modal-field">
+      <label class="field-label" for="groupStateFilter">STATE</label>
+      <select id="groupStateFilter"><option value="">All states</option>${e}</select>
+    </div>
+    <div class="biz-toolbar"><button type="button" class="button-primary" data-group-tab="create">Create a group</button></div>
+    ${t||F(j.stateRows.length?`No approved groups here yet`:`Loading groups…`,`Any signed-in neighbour can create a group for a street, an LGA or a whole state. An admin approves it before it appears here.`,{label:`Create the first group`,tab:`create`})}`}function R(){return`<p class="biz-note">Your feed shows posts from these places only. You can follow anywhere in Nigeria — where you live does not limit you.</p>
+    ${j.followed.map(I).join(``)||F(`You are not following anything yet`,`Follow a state, an LGA or a street and its posts appear on your home feed.`,{label:`Find a group`,tab:`discover`})}`}function z(){let e=j.stateRows.map(e=>`<option value="${a(e.name)}">${a(e.name)}</option>`).join(``),t=j.lgas.map(e=>`<option value="${a(e.name)}">${a(e.name)}</option>`).join(``);return`${j.created?`<div class="settings-card">
+        <div class="settings-title">Waiting for admin approval</div>
+        <p class="tiny-note">${a(j.created.name)} was saved as pending. It stays hidden from everyone else until an admin approves it.</p>
+        <button type="button" class="button-secondary full-width" data-group-tab="discover">Back to groups</button>
+      </div>`:j.existing?`<div class="settings-card">
+          <div class="settings-title">This group already exists</div>
+          <p class="tiny-note">${a(j.existing.name)} — ${a(f(j.existing))}. ${j.existing.status===`approved`?`Follow it instead of creating a duplicate.`:`It is waiting for admin approval, so it cannot be followed yet.`}</p>
+          ${j.existing.status===`approved`?`<button type="button" class="button-primary full-width" data-group-follow="${a(j.existing.id)}">Follow it instead</button>`:``}
+        </div>`:``}
+    ${j.createError?`<div class="settings-card"><p class="tiny-note">${a(j.createError)}</p></div>`:``}
+    <form id="createGroupForm">
+      <div class="modal-field">
+        <label class="field-label" for="cgType">WHAT KIND OF PLACE?</label>
+        <select id="cgType">
+          <option value="street">Street</option>
+          <option value="lga">LGA</option>
+          <option value="state">State</option>
+        </select>
+      </div>
+      <button type="button" class="button-secondary full-width" id="cgLocate">Use my current location</button>
+      <p class="tiny-note" id="cgLocateNote">Location is only a helper. You always confirm the state and LGA.</p>
+      <div class="modal-field">
+        <label class="field-label" for="cgState">STATE</label>
+        <select id="cgState" required><option value="">Choose a state</option>${e}</select>
+      </div>
+      <div class="modal-field" id="cgLgaField">
+        <label class="field-label" for="cgLga">LGA</label>
+        <select id="cgLga" required disabled><option value="">Choose a state first</option>${t}</select>
+      </div>
+      <div class="modal-field" id="cgStreetField">
+        <label class="field-label" for="cgStreet">STREET NAME</label>
+        <input id="cgStreet" maxlength="80" placeholder="e.g. Allen Avenue" autocomplete="off" />
+      </div>
+      <div class="modal-field">
+        <label class="field-label" for="cgDescription">DESCRIPTION (OPTIONAL)</label>
+        <textarea id="cgDescription" maxlength="500" placeholder="What is this group for?"></textarea>
+      </div>
+      <div class="modal-field">
+        <label class="field-label" for="cgCover">COVER PHOTO (OPTIONAL)</label>
+        <input id="cgCover" type="file" accept="image/jpeg,image/png,image/webp" />
+      </div>
+      <p class="biz-note">Only one group can exist for a place. If it already exists we will show it so you can follow it instead.</p>
+      <button type="submit" class="button-primary full-width" id="cgSubmit">Create group</button>
+    </form>`}function B(){let e=j.detail;if(!e)return L();let n=N(e.id),r=j.detailPosts.map(e=>{let n=e.media_path?j.media.get(e.media_path):void 0;return`<div class="biz-row"><div class="biz-row-main">
+        <strong>${a(e.author??`Neighbour`)}</strong>
+        <small>${a(e.body)}</small>
+        ${n?`<img class="post-media" src="${a(n)}" alt="Photo shared by ${a(e.author??`a neighbour`)}" loading="lazy" />`:``}
+        <small>${a(t(e.created_at))} · ${e.likes_count} ${e.likes_count===1?`like`:`likes`}</small>
+      </div></div>`}).join(``);return`<button type="button" class="text-action" data-group-back="1" style="margin-bottom:10px">‹ All groups</button>
+    ${e.cover_url?`<img class="post-media" src="${a(e.cover_url)}" alt="${a(e.name)} cover photo" />`:``}
+    <h2>${a(e.name)}</h2>
+    <p class="tiny-note">${a(d[e.type])} · ${a(f(e))} · ${a(M(e.members_count))}</p>
+    ${e.description?`<p class="map-detail-text">${a(e.description)}</p>`:``}
+    <div class="biz-toolbar">
+      <button type="button" class="${n?`button-secondary`:`button-primary`}" data-group-follow="${a(e.id)}">${n?`Unfollow`:`Follow`}</button>
+      ${n?`<button type="button" class="button-secondary" data-group-post="${a(e.id)}">Post here</button>`:``}
+    </div>
+    <div class="settings-card">
+      <div class="settings-title">Latest posts</div>
+      ${r||`<p class="tiny-note">No posts in this group yet.</p>`}
+    </div>
+    ${j.userId===e.created_by?D(e.id):``}`}function V(){return j.admin?`<p class="biz-note">New groups stay hidden until you approve them. Rejected groups stay hidden, but the place can be submitted again later.</p>
+    ${j.pending.map(e=>`<div class="community-row">
+        <span>
+          <strong>${a(e.name)}</strong>
+          <small>${a(d[e.type])} · ${a(f(e))} · requested ${a(t(e.created_at))}</small>
+          ${e.description?`<small class="tiny-note">${a(e.description)}</small>`:``}
+        </span>
+        <button type="button" class="connect-button" data-group-approve="${a(e.id)}">Approve</button>
+        <button type="button" class="connect-button" data-group-reject="${a(e.id)}">Reject</button>
+      </div>`).join(``)||`<div class="biz-empty"><strong>No group requests</strong><p>Every group has been reviewed.</p></div>`}`:`<div class="settings-card">
+      <div class="settings-title">Admin email not registered</div>
+      <p class="tiny-note">${a(u)} is set as VITE_ADMIN_EMAIL, but it is not in the database yet. In the Supabase SQL Editor run:</p>
+      <p class="biz-note">insert into public.group_admins (email) values ('${a(u)}') on conflict do nothing;</p>
+    </div>`}function H(){return j.detail?B():j.tab===`following`?R():j.tab===`create`?z():j.tab===`requests`?V():L()}function U(){if(!document.getElementById(`groupsScreen`))return;let e=document.activeElement?.id===`groupSearch`;if(o(`groupsTabs`).innerHTML=P(),o(`groupsBody`).innerHTML=H(),j.detail&&j.userId&&j.userId===j.detail.created_by&&A(j.detail.id),e){let e=document.getElementById(`groupSearch`);e&&(e.focus(),e.setSelectionRange(e.value.length,e.value.length))}}async function W(){let[e,t]=await Promise.all([g({search:j.search,type:j.type,state:j.stateFilter}),_()]);if(j.groups=e,j.followed=t,j.detail){let n=[...e,...t].find(e=>e.id===j.detail?.id);n&&(j.detail=n)}}async function G(){try{j.stateRows.length||(j.stateRows=await ee()),j.admin=await S(),await W(),j.pending=j.admin?await v():[]}catch(e){r(e instanceof Error?e.message:`Could not load groups.`)}U()}async function K(t=`discover`){let{data:n}=await e.auth.getUser();if(!n.user){r(`Sign in to create or follow a group.`);return}j.userId=n.user.id,j.envAdmin=!!u&&(n.user.email??``).toLowerCase()===u,j.tab=t,j.detail=null,j.created=null,j.existing=null,j.createError=``,document.getElementById(`groupsScreen`)?.classList.remove(`hidden`),U(),await G(),window.scrollTo(0,0)}function q(){document.getElementById(`groupsScreen`)?.classList.add(`hidden`),j.detail=null}async function J(e){let t=[...j.groups,...j.followed,...j.pending].find(t=>t.id===e);if(!t)return;j.detail=t,j.detailPosts=await C(e);let r=j.detailPosts.map(e=>e.media_path).filter(e=>!!e);r.length&&(await n(`post-media`,r,3600)).forEach((e,t)=>j.media.set(t,e)),U()}async function Y(e){let t=N(e),n=t?await b(e):await y(e);if(n.error)return r(n.error);await W(),U(),window.dispatchEvent(new CustomEvent(`my-street:groups-changed`)),r(t?`Unfollowed.`:`Following. This group's posts now appear in your feed.`)}async function X(e,t){let n=await x(e,t);if(n.error)return r(n.error);j.pending=await v(),await W(),U(),window.dispatchEvent(new CustomEvent(`my-street:groups-changed`)),r(t===`approved`?`Group approved. It is now public.`:`Group rejected. It stays hidden.`)}async function ie(e){let t=document.getElementById(`cgLga`);if(t){if(!e){j.lgas=[],t.innerHTML=`<option value="">Choose a state first</option>`,t.disabled=!0;return}try{j.lgas=await te(e)}catch(e){r(e instanceof Error?e.message:`Could not load LGAs.`);return}t.innerHTML=`<option value="">Choose an LGA</option>${j.lgas.map(e=>`<option value="${a(e.name)}">${a(e.name)}</option>`).join(``)}`,t.disabled=!1}}function ae(){let e=document.getElementById(`cgType`)?.value??`street`,t=document.getElementById(`cgLgaField`),n=document.getElementById(`cgStreetField`);if(t?.classList.toggle(`hidden`,e===`state`),n?.classList.toggle(`hidden`,e!==`street`),e===`state`){let e=document.getElementById(`cgLga`);e&&(e.value=``)}}async function oe(e){let t=document.getElementById(`cgSubmit`),n=document.getElementById(`cgType`).value||`street`,r=document.getElementById(`cgState`).value,i=n===`state`?``:document.getElementById(`cgLga`).value,a=n===`street`?document.getElementById(`cgStreet`).value.trim():``,o=document.getElementById(`cgDescription`).value.trim(),c=document.getElementById(`cgCover`);if(j.createError=``,j.created=null,j.existing=null,!r)return j.createError=`Choose a state from the official list.`,U();if(n!==`state`&&!i)return j.createError=`Choose an LGA from the official list.`,U();if(n===`street`&&a.length<2)return j.createError=`Enter the street name.`,U();t&&(t.disabled=!0,t.textContent=`Saving…`);try{let t=null,l=c.files?.[0]??null;if(l)try{t=await s(l,j.userId,`covers`)}catch(e){j.createError=e instanceof Error?e.message:`The cover photo could not be uploaded.`;return}let u=await ne({type:n,state_name:r,lga_name:i,street_name:a,description:o,cover_url:t,created_by:j.userId});if(u.error){j.createError=u.error;return}if(u.existing){j.existing=u.existing;return}u.group&&(j.created=u.group,e.reset(),window.dispatchEvent(new CustomEvent(`my-street:groups-changed`)))}finally{t&&(t.disabled=!1,t.textContent=`Create group`),U()}}function Z(e){let t=e.target.closest(`[data-group-open],[data-group-follow],[data-group-approve],[data-group-reject],[data-group-back],[data-group-post],[data-group-tab],[data-group-type]`);if(!t)return;let n=t.dataset.groupOpen;if(n)return void J(n);let r=t.dataset.groupFollow;if(r)return void Y(r);let i=t.dataset.groupApprove;if(i)return void X(i,`approved`);let a=t.dataset.groupReject;if(a)return void X(a,`rejected`);if(t.dataset.groupBack)return j.detail=null,j.detailPosts=[],U();let o=t.dataset.groupPost;if(o){window.dispatchEvent(new CustomEvent(`my-street:new-post`,{detail:{groupId:o}}));return}let s=t.dataset.groupTab;if(s){j.tab=s,j.detail=null,j.created=null,j.existing=null,j.createError=``,U(),(s===`discover`||s===`following`)&&W().then(U),s===`requests`&&v().then(e=>{j.pending=e,U()});return}let c=t.dataset.groupType;c&&(j.type=c,W().then(U))}function se(e){let t=e.target;if(t.id===`cgType`)return ae();if(t.id===`cgState`)return void ie(t.value);t.id===`groupStateFilter`&&(j.stateFilter=t.value,W().then(U))}function ce(e){let t=e.target;t.id===`groupSearch`&&(j.search=t.value,window.clearTimeout(Q),Q=window.setTimeout(()=>void W().then(U),280))}var Q=0,$=!1;function le(){$||($=!0,o(`groupsTabs`).addEventListener(`click`,Z),o(`groupsBody`).addEventListener(`click`,Z),o(`groupsBody`).addEventListener(`change`,se),o(`groupsBody`).addEventListener(`input`,ce),o(`groupsBody`).addEventListener(`submit`,e=>{let t=e.target.closest(`#createGroupForm`);t&&(e.preventDefault(),oe(t))}),o(`groupsClose`).onclick=q)}async function ue(e){if(!await S()){e.innerHTML=``;return}let t=n=>{e.innerHTML=`<div style="max-width:960px;margin:16px auto 0;padding:0 16px">
+      <div class="settings-card">
+      <div class="settings-title">Group requests (${n.length})</div>
+      ${n.length?n.map(e=>`<div class="community-row">
+                  <span><strong>${a(e.name)}</strong><small>${a(d[e.type])} · ${a(f(e))}</small></span>
+                  <button type="button" class="connect-button" data-approve-group="${a(e.id)}">Approve</button>
+                  <button type="button" class="connect-button" data-reject-group="${a(e.id)}">Reject</button>
+                </div>`).join(``):`<p class="tiny-note">No groups are waiting for approval.</p>`}
+      </div>
+    </div>`,e.querySelectorAll(`[data-approve-group],[data-reject-group]`).forEach(e=>{e.onclick=async()=>{let n=e.dataset.approveGroup??e.dataset.rejectGroup;if(!n)return;let i=e.dataset.approveGroup?`approved`:`rejected`,a=await x(n,i);if(a.error)return r(a.error);r(i===`approved`?`Group approved.`:`Group rejected.`),t(await v())}})};t(await v())}function de(){le()}export{q as closeGroups,f as i,de as initGroups,ue as mountGroupRequests,_ as n,K as openGroups,g as r,y as t};
