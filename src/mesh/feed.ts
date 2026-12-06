@@ -40,7 +40,9 @@ export type FeedPost = {
   created_at: string; likes: number; liked: boolean; commentCount: number;
 };
 
-export const categoryLabel = (id: string) => CATEGORIES.find((c) => c.id === id)?.label ?? "Community";
+/* Free-text categories are stored as typed, so an unknown id is its own label. */
+export const categoryLabel = (id: string) =>
+  CATEGORIES.find((c) => c.id === id)?.label ?? (id ? id.charAt(0).toUpperCase() + id.slice(1) : "Community");
 export const postTypeLabel = (id: string) => POST_TYPES.find((t) => t.id === id)?.label ?? "";
 export const statusLabel = (id: string) => POST_STATUSES.find((s) => s.id === id)?.label ?? "Open";
 

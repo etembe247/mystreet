@@ -1456,6 +1456,25 @@ body {
   margin-top: 4px
 }
 
+.chat-call {
+  border: 0;
+  background: transparent;
+  color: #0fa36b;
+  padding: 6px;
+  cursor: pointer;
+  line-height: 0
+}
+
+.chat-call svg {
+  width: 20px;
+  height: 20px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round
+}
+
 .chat-menu {
   border: 0;
   background: transparent;

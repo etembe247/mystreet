@@ -8,10 +8,11 @@ import { closeAdmin, openAdmin } from "./admin";
 import { closeCommunityDesk, mountCommunityDesk, refreshCommunityStrip } from "./community";
 import { mediaUrls, removeMedia, uploadMedia } from "./storage";
 import { ensureProfileForOAuthUser, logActivity, signInWithEmail, signInWithGoogle, signUpWithEmail } from "@/lib/auth";
-import { uploadToCloudinary } from "@/lib/cloudinary";
+import { prepareProfilePhoto, uploadToCloudinary } from "@/lib/cloudinary";
 import { followGroup, listFollowedGroups, listGroups, placeLabel, type Group } from "@/lib/groups";
 import { closeGroups, initGroups, openGroups } from "./groups";
 import { hydrateWallet, initWallet } from "./wallet";
+import { closeJitsiCall, createCallSession, openJitsiCall, updateCallStatus, type CallSession } from "./calls";
 
 type Community = { id: string; name: string; kind: string; area: string; status: string };
 type Comment = { id: string; post_id: string; parent_id: string | null; author_id: string; body: string; created_at: string; edited_at?: string | null };
@@ -525,6 +526,7 @@ async function loadComments(postId: string) {
   const p = st.posts.find((x) => x.id === postId);
   if (p) p.commentCount = rows.length;
 }
+type PostTarget = { id: string; community_id: string; name: string };
 async function showNewPost(groupId?: string) {
   let groups: Group[] = [];
   try {
@@ -533,7 +535,14 @@ async function showNewPost(groupId?: string) {
     return toast("Couldn't load your groups. Check your connection.");
   }
   st.groups = groups;
-  if (!groups.length) {
+  /* A public post needs no group: it goes straight to your current street. */
+  const targets: PostTarget[] = groups
+    .filter((group): group is Group & { community_id: string } => Boolean(group.community_id))
+    .map((group) => ({ id: group.id, community_id: group.community_id, name: `${group.name} · ${placeLabel(group)}` }));
+  if (st.communityId && st.communities.some((c) => c.id === st.communityId)) {
+    targets.unshift({ id: "", community_id: st.communityId, name: `${current()?.name ?? "Your street"} · Public post` });
+  }
+  if (!targets.length) {
     openModal(`<button class="modal-close" aria-label="Close">×</button><p class="eyebrow">GROUPS</p><h2>Follow a group first</h2><p>Posts go to a group you follow — your street, your LGA or your state. Following a group also puts its posts on your feed.</p><div class="modal-actions"><button class="button-primary" id="followFirstButton" type="button">Find a group</button></div>`, () => {
       $("followFirstButton").onclick = () => {
         closeModal();
@@ -542,22 +551,31 @@ async function showNewPost(groupId?: string) {
     });
     return;
   }
-  const chosen = groups.find((group) => group.id === groupId) ?? groups[0]!;
-  const placeName = (group: Group) => `${group.name} · ${placeLabel(group)}`;
-  openModal(`<button class="modal-close" aria-label="Close">×</button><p class="eyebrow">NEW POST</p><h2>Share with a group</h2>
-  <form id="postForm"><div class="modal-field"><label for="postGroup">GROUP</label><select id="postGroup">${groups.map((group) => `<option value="${group.id}"${group.id === chosen.id ? " selected" : ""}>${esc(placeName(group))}</option>`).join("")}</select></div><div class="modal-field"><label for="postCategory">CATEGORY</label><select id="postCategory">${CATEGORIES.map((c) => `<option value="${c.id}">${c.label}</option>`).join("")}</select></div>
+  const chosen = targets.find((target) => target.id === groupId) ?? targets[0]!;
+  openModal(`<button class="modal-close" aria-label="Close">×</button><p class="eyebrow">NEW POST</p><h2>Share with your street</h2>
+  <form id="postForm"><div class="modal-field"><label for="postGroup">WHERE</label><select id="postGroup">${targets.map((target) => `<option value="${target.id}"${target.id === chosen.id ? " selected" : ""}>${esc(target.name)}</option>`).join("")}</select></div>
+  <div class="modal-field"><label for="postCategory">CATEGORY</label><select id="postCategory">${CATEGORIES.map((c) => `<option value="${c.id}">${c.label}</option>`).join("")}<option value="__custom">Other — type my own</option></select></div>
+  <div class="modal-field hidden" id="postCategoryCustomField"><label for="postCategoryCustom">YOUR CATEGORY</label><input id="postCategoryCustom" maxlength="30" placeholder="e.g. Security, Market days" /></div>
   <div class="modal-field"><label for="postType">WHAT IS THIS?</label><select id="postType"><option value="">General update</option>${POST_TYPES.map((t) => `<option value="${t.id}">${t.label}</option>`).join("")}</select></div>
   <div class="modal-field"><label for="postPrice">PRICE (OPTIONAL)</label><input id="postPrice" inputmode="decimal" maxlength="12" placeholder="e.g. 2500" /></div>
   <div class="modal-field"><label for="postBody">WHAT'S HAPPENING?</label><textarea id="postBody" maxlength="3000" required placeholder="Share news, sell something, ask for help or report a problem..."></textarea></div>
   <div class="modal-field"><label for="postImage">PHOTO OR VIDEO (OPTIONAL)</label><input id="postImage" type="file" accept="image/jpeg,image/png,image/webp,image/gif,video/mp4,video/webm,video/quicktime" /></div>
   <p class="modal-note">Don't share anyone's home address or private details.</p>
   <div class="modal-actions"><button class="button-primary" type="submit" id="postSubmit">Post</button></div></form>`, () => {
+    $<HTMLSelectElement>("postCategory").onchange = () => {
+      const custom = $<HTMLSelectElement>("postCategory").value === "__custom";
+      $("postCategoryCustomField").classList.toggle("hidden", !custom);
+      if (custom) $<HTMLInputElement>("postCategoryCustom").focus();
+    };
     $<HTMLFormElement>("postForm").onsubmit = async (e) => {
       e.preventDefault();
       const body = $<HTMLTextAreaElement>("postBody").value.trim();
       if (!body) return;
-      const selected = groups.find((group) => group.id === $<HTMLSelectElement>("postGroup").value) ?? chosen;
-      if (!selected.community_id) return toast("That group is not ready yet. Try again in a moment.");
+      const selected = targets.find((target) => target.id === $<HTMLSelectElement>("postGroup").value) ?? chosen;
+      const categoryChoice = $<HTMLSelectElement>("postCategory").value;
+      const category = categoryChoice === "__custom"
+        ? ($<HTMLInputElement>("postCategoryCustom").value.trim().slice(0, 30) || "community")
+        : categoryChoice;
       const button = $<HTMLButtonElement>("postSubmit");
       button.disabled = true;
       button.textContent = "Posting…";
@@ -567,8 +585,8 @@ async function showNewPost(groupId?: string) {
         .from("posts")
         .insert({
           community_id: selected.community_id,
-          group_id: selected.id,
-          category: $<HTMLSelectElement>("postCategory").value,
+          group_id: selected.id || null,
+          category,
           body,
           post_type: $<HTMLSelectElement>("postType").value || null,
           price: price !== null && Number.isFinite(price) ? price : null,
@@ -795,6 +813,101 @@ function chatSubtitle(c: Conversation) {
   const role = memberOf(c)?.role;
   return `${community} · ${c.category}${role && role !== "member" ? ` · ${role}` : ""}`;
 }
+/* Calls are allowed only in personal chats and verified street groups. */
+let callChannel: ReturnType<typeof supabase.channel> | null = null;
+let activeCallId: string | null = null;
+function communityOf(id: string | null) {
+  return st.communities.find((x) => x.id === id) ?? st.follows.find((x) => x.id === id) ?? null;
+}
+function callAllowed(c: Conversation): boolean {
+  if (c.kind === "direct") return true;
+  const community = communityOf(c.community_id);
+  return Boolean(community && community.kind === "street" && community.status === "verified");
+}
+function renderCallButtons(c: Conversation | null) {
+  const allowed = Boolean(c && joinedChat(c) && callAllowed(c));
+  $("callAudioButton").classList.toggle("hidden", !allowed);
+  $("callVideoButton").classList.toggle("hidden", !allowed);
+}
+async function startCall(kind: "audio" | "video") {
+  const c = activeChat();
+  if (!c) return;
+  if (!callAllowed(c)) return toast("Calling is available in personal chats and verified street groups only.");
+  const direct = c.kind === "direct";
+  const session = await createCallSession({
+    call_type: kind,
+    context_type: direct ? "dm" : "street",
+    caller_id: st.userId,
+    recipient_id: direct ? otherMember(c) : null,
+    street_id: direct ? null : c.community_id,
+  });
+  if (!session) return toast("Couldn't start the call. Check your connection and try again.");
+  activeCallId = session.id;
+  const hangup = () => {
+    void updateCallStatus(session.id, "ended");
+    if (activeCallId === session.id) activeCallId = null;
+  };
+  try {
+    await openJitsiCall({
+      roomName: session.room_name,
+      audioOnly: kind === "audio",
+      displayName: st.name || "Neighbour",
+      onHangup: hangup,
+    });
+  } catch {
+    await updateCallStatus(session.id, "ended");
+    activeCallId = null;
+    return toast("The call could not open on this device.");
+  }
+  await updateCallStatus(session.id, "accepted");
+  toast(direct ? `Calling ${chatTitle(c)}…` : "You joined the street call.");
+}
+function showIncomingCall(session: CallSession) {
+  if (activeCallId) return;
+  const kind = session.call_type === "audio" ? "audio call" : "video call";
+  openModal(`<p class="eyebrow">INCOMING CALL</p><h2>${esc(nameOf(session.caller_id))}</h2><p>Is calling you — ${kind}. Answer only if you know this neighbour.</p>
+    <div class="modal-actions"><button class="button-secondary" id="declineCallButton" type="button">Decline</button><button class="button-primary" id="acceptCallButton" type="button">Accept</button></div>`, () => {
+    $("declineCallButton").onclick = async () => {
+      await updateCallStatus(session.id, "declined");
+      closeModal();
+    };
+    $("acceptCallButton").onclick = async () => {
+      closeModal();
+      await updateCallStatus(session.id, "accepted");
+      activeCallId = session.id;
+      try {
+        await openJitsiCall({
+          roomName: session.room_name,
+          audioOnly: session.call_type === "audio",
+          displayName: st.name || "Neighbour",
+          onHangup: () => {
+            void updateCallStatus(session.id, "ended");
+            if (activeCallId === session.id) activeCallId = null;
+          },
+        });
+      } catch {
+        activeCallId = null;
+        await updateCallStatus(session.id, "ended");
+        toast("The call could not open on this device.");
+      }
+    };
+  });
+}
+function subscribeToCalls() {
+  if (!st.userId || callChannel) return;
+  callChannel = supabase
+    .channel(`calls-${st.userId}`)
+    .on(
+      "postgres_changes",
+      { event: "INSERT", schema: "public", table: "call_sessions", filter: `recipient_id=eq.${st.userId}` },
+      (payload) => {
+        const session = payload.new as CallSession;
+        if (!session?.room_name || session.caller_id === st.userId) return;
+        void loadNames([session.caller_id]).then(() => showIncomingCall(session));
+      },
+    )
+    .subscribe();
+}
 async function loadConversations() {
   if (!st.userId) return;
   const { data, error } = await supabase.from("conversations").select("*, conversation_members(*)").order("created_at", { ascending: false });
@@ -928,6 +1041,7 @@ function renderChatHeader() {
       : `${typing.length} people are typing…`
     : chatSubtitle(c);
   $("chatHeadAvatar").textContent = initials(title);
+  renderCallButtons(c);
 }
 function closeChat() {
   if (messageChannel) { void supabase.removeChannel(messageChannel); messageChannel = null; }
@@ -1632,12 +1746,15 @@ async function onSignedIn(userId: string, email: string) {
   subscribeToFeed();
   void loadConversations();
   void loadBlocked();
+  subscribeToCalls();
 }
 function onSignedOut() {
   ensuredProfileFor = "";
   if (messageChannel) { void supabase.removeChannel(messageChannel); messageChannel = null; }
   if (typingChannel) { void supabase.removeChannel(typingChannel); typingChannel = null; }
   if (feedChannel) { void supabase.removeChannel(feedChannel); feedChannel = null; }
+  if (callChannel) { void supabase.removeChannel(callChannel); callChannel = null; }
+  closeJitsiCall(); activeCallId = null; renderCallButtons(null);
   Object.assign(st, { userId: "", email: "", name: "", username: "", profile: null, communityId: null, communities: [], follows: [], groups: [], posts: [], conversations: [], activeConversation: null, messages: [], blocked: [], notifications: [], savedPosts: [], neighbours: [], businessFollows: [], typing: [], messagesHasMore: false, messagesLoadingOlder: false, isMod: false, isAdmin: false, businessId: null, businessState: "", scope: "street", page: 20, hasMore: false });
   document.getElementById("platformNotice")?.classList.add("hidden");
   document.getElementById("accountStanding")?.classList.add("hidden");
@@ -1745,6 +1862,8 @@ export function start() {
     void showNewPost(groupId);
   });
   $("closeChatButton").onclick = closeChat; $("chatMessages").addEventListener("click", onMessageAction); $("chatMenuButton").onclick = showChatOptions;
+  $("callAudioButton").onclick = () => void startCall("audio");
+  $("callVideoButton").onclick = () => void startCall("video");
   $<HTMLInputElement>("messageSearch").oninput = (e) => { st.messageSearch = (e.target as HTMLInputElement).value; renderMessages(); };
   $("cancelReplyButton").onclick = () => { st.replyTo = null; $("replyPreview").classList.add("hidden"); };
   $("attachImageButton").onclick = () => $<HTMLInputElement>("chatImageInput").click();
@@ -1797,7 +1916,8 @@ export function start() {
     input.value = "";
     if (!file) return;
     try {
-      const url = await uploadToCloudinary(file, st.userId, "avatars");
+      const photo = await prepareProfilePhoto(file);
+      const url = await uploadToCloudinary(photo, st.userId, "avatars");
       const { error } = await db.from("profiles").update({ avatar_url: url }).eq("id", st.userId);
       if (error) return toast(error.message);
       if (st.profile) st.profile.avatar_url = url;

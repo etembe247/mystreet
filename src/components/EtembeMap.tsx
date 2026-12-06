@@ -42,6 +42,7 @@ import { $, avatarClass, confirmAction, esc, initials, openModal, toast, timeAgo
 const DEFAULT_SERVICES = {
   style: "https://tiles.openfreemap.org/styles/liberty",
   photon: "https://photon.komoot.io",
+  valhalla: "https://valhalla1.openstreetmap.de",
   osrm: "https://router.project-osrm.org",
 };
 type Services = typeof DEFAULT_SERVICES;
@@ -103,6 +104,7 @@ const readServices = (): Services => {
     return {
       style: parsed.style?.trim() || DEFAULT_SERVICES.style,
       photon: parsed.photon?.trim().replace(/\/$/, "") || DEFAULT_SERVICES.photon,
+      valhalla: parsed.valhalla?.trim().replace(/\/$/, "") || DEFAULT_SERVICES.valhalla,
       osrm: parsed.osrm?.trim().replace(/\/$/, "") || DEFAULT_SERVICES.osrm,
     };
   } catch {
@@ -152,21 +154,122 @@ async function reverseLabel(point: Coordinates, services: Services): Promise<str
   }
 }
 
+/* Decode a Valhalla encoded polyline (precision 6) into [lng, lat] pairs. */
+function decodePolyline(encoded: string, precision = 6): [number, number][] {
+  const factor = 10 ** precision;
+  const points: [number, number][] = [];
+  let index = 0;
+  let lat = 0;
+  let lng = 0;
+  while (index < encoded.length) {
+    let result = 0;
+    let shift = 0;
+    let byte: number;
+    do {
+      byte = encoded.charCodeAt(index++) - 63;
+      result |= (byte & 0x1f) << shift;
+      shift += 5;
+    } while (byte >= 0x20);
+    lat += result & 1 ? ~(result >> 1) : result >> 1;
+    result = 0;
+    shift = 0;
+    do {
+      byte = encoded.charCodeAt(index++) - 63;
+      result |= (byte & 0x1f) << shift;
+      shift += 5;
+    } while (byte >= 0x20);
+    lng += result & 1 ? ~(result >> 1) : result >> 1;
+    points.push([lng / factor, lat / factor]);
+  }
+  return points;
+}
+
+const VALHALLA_MANEUVER: Record<number, { type: string; modifier?: string }> = {
+  1: { type: "depart" },
+  2: { type: "depart", modifier: "right" },
+  3: { type: "depart", modifier: "left" },
+  4: { type: "arrive" },
+  5: { type: "arrive", modifier: "right" },
+  6: { type: "arrive", modifier: "left" },
+  7: { type: "new name" },
+  8: { type: "continue" },
+  9: { type: "turn", modifier: "left" },
+  10: { type: "turn", modifier: "right" },
+  11: { type: "merge" },
+  12: { type: "roundabout", modifier: "left" },
+  13: { type: "roundabout", modifier: "right" },
+  14: { type: "turn", modifier: "left" },
+  15: { type: "turn", modifier: "right" },
+  16: { type: "keep", modifier: "left" },
+  17: { type: "keep", modifier: "right" },
+  18: { type: "ramp", modifier: "left" },
+  19: { type: "ramp", modifier: "right" },
+  20: { type: "ramp", modifier: "straight" },
+  21: { type: "exit", modifier: "left" },
+  22: { type: "exit", modifier: "right" },
+  23: { type: "continue", modifier: "straight" },
+  24: { type: "continue", modifier: "left" },
+  25: { type: "continue", modifier: "right" },
+  26: { type: "merge", modifier: "left" },
+  27: { type: "merge", modifier: "right" },
+};
+
+async function fetchValhalla(
+  from: Coordinates,
+  to: Coordinates,
+  mode: ModeId,
+  services: Services,
+): Promise<{ options: RouteResult[]; note: string } | null> {
+  const costing = mode === "walking" ? "pedestrian" : mode === "cycling" ? "bicycle" : "auto";
+  const body = { locations: [{ lat: from.latitude, lon: from.longitude }, { lat: to.latitude, lon: to.longitude }], costing, directions_options: { units: "kilometers" } };
+  const url = `${services.valhalla}/route?json=${encodeURIComponent(JSON.stringify(body))}`;
+  const res = await fetch(url, { headers: { Accept: "application/json" } });
+  if (!res.ok) return null;
+  const data = (await res.json()) as {
+    trip?: {
+      summary?: { length: number; time: number };
+      legs?: { shape?: string; maneuvers?: { type: number; instruction: string; length: number; time: number; street_names?: string[] }[] }[];
+    };
+  };
+  const trip = data.trip;
+  if (!trip?.legs?.length) return null;
+  const leg = trip.legs[0]!;
+  const geometry = leg.shape ? decodePolyline(leg.shape, 6) : [];
+  if (!geometry.length) return null;
+  const steps = (leg.maneuvers ?? []).map((m) => ({
+    distance: Math.round((m.length || 0) * 1000),
+    name: m.street_names?.join(", ") || m.instruction,
+    maneuver: VALHALLA_MANEUVER[m.type] ?? { type: "continue" },
+  }));
+  const distance = Math.round((trip.summary?.length || 0) * 1000);
+  const duration = Math.round(trip.summary?.time || 0);
+  return {
+    options: [{ distance, duration, geometry, steps }],
+    note: mode === "driving" ? "Estimated from the road network via Valhalla, not live traffic." : "Estimated from the map's path network via Valhalla.",
+  };
+}
+
 async function fetchRoute(
   from: Coordinates,
   to: Coordinates,
   mode: ModeId,
   services: Services,
 ): Promise<{ options: RouteResult[]; note: string }> {
+  try {
+    const result = await fetchValhalla(from, to, mode, services);
+    if (result) return result;
+  } catch {
+    /* fall back to OSRM */
+  }
   const profile = MODES.find((m) => m.id === mode)?.profile ?? "driving";
   const url = `${services.osrm}/route/v1/${profile}/${from.longitude},${from.latitude};${to.longitude},${to.latitude}?overview=full&geometries=geojson&steps=true&alternatives=3`;
   const res = await fetch(url, { headers: { Accept: "application/json" } });
   if (!res.ok) {
     const detail = await res.text().catch(() => "");
     if (res.status === 400 && detail.toLowerCase().includes("profile")) {
-      throw new Error("This routing server only supports driving. Add a self-hosted OSRM URL in Map settings for walking and cycling.");
+      throw new Error("This routing server only supports driving. Add a self-hosted OSRM or Valhalla URL in Map settings for walking and cycling.");
     }
-    throw new Error("The routing service did not answer. Try again, or use a self-hosted OSRM server.");
+    throw new Error("The routing service did not answer. Try again, or use a self-hosted routing server.");
   }
   const body = (await res.json()) as { code?: string; message?: string; routes?: OsrmRoute[] };
   if (body.code && body.code !== "Ok") throw new Error(body.message ?? "No route found between these points.");
@@ -364,8 +467,8 @@ export default function EtembeMap() {
       instance = new maplibregl.Map({
         container: container.current,
         style: services.style,
-        center: [7.4893, 9.0579],
-        zoom: 12,
+        center: [3.3792, 6.5244],
+        zoom: 14,
         attributionControl: false,
       });
     } catch {
@@ -967,7 +1070,8 @@ export default function EtembeMap() {
        <p>MY STREET uses OpenStreetMap data through open services. You can point these at your own self-hosted servers.</p>
        <div class="modal-field"><label for="styleUrl">MAP STYLE URL</label><input id="styleUrl" value="${esc(services.style)}" /></div>
        <div class="modal-field"><label for="photonUrl">SEARCH (PHOTON) URL</label><input id="photonUrl" value="${esc(services.photon)}" /></div>
-       <div class="modal-field"><label for="osrmUrl">ROUTING (OSRM) URL</label><input id="osrmUrl" value="${esc(services.osrm)}" /></div>
+       <div class="modal-field"><label for="valhallaUrl">ROUTING (VALHALLA) URL</label><input id="valhallaUrl" value="${esc(services.valhalla)}" /></div>
+       <div class="modal-field"><label for="osrmUrl">ROUTING (OSRM FALLBACK) URL</label><input id="osrmUrl" value="${esc(services.osrm)}" /></div>
        <div class="modal-field"><label for="areaRadiusInput">COMMUNITY AREA RADIUS (METRES)</label><input id="areaRadiusInput" type="number" min="100" max="10000" step="100" value="${areaRadius}" /></div>
        <label class="radio-choice"><input type="checkbox" id="showAreaInput" ${showArea ? "checked" : ""} /> Show the approximate community area</label>
        <p class="modal-note">Public OSM demo servers are shared, rate-limited and not guaranteed. Heavy use needs your own servers. The community area is a circle around what your street has mapped — not an official boundary.</p>
@@ -985,6 +1089,7 @@ export default function EtembeMap() {
           const next: Services = {
             style: $<HTMLInputElement>("styleUrl").value.trim() || DEFAULT_SERVICES.style,
             photon: $<HTMLInputElement>("photonUrl").value.trim().replace(/\/$/, "") || DEFAULT_SERVICES.photon,
+            valhalla: $<HTMLInputElement>("valhallaUrl").value.trim().replace(/\/$/, "") || DEFAULT_SERVICES.valhalla,
             osrm: $<HTMLInputElement>("osrmUrl").value.trim().replace(/\/$/, "") || DEFAULT_SERVICES.osrm,
           };
           const radius = Math.max(100, Math.min(10_000, Number($<HTMLInputElement>("areaRadiusInput").value || 800)));

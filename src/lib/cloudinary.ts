@@ -89,6 +89,58 @@ export type UploadFolder =
 
 export type CloudinaryUpload = { url: string; resourceType: CloudinaryResource };
 
+/** Profile photos are capped at 80 KB by product policy. */
+export const PROFILE_PHOTO_LIMIT = 80 * 1024;
+
+/**
+ * Shrink a chosen picture until it fits the 80 KB profile-photo cap. Small
+ * files pass through untouched; large ones are re-encoded as JPEG at a few
+ * sizes and qualities. Throws a user-safe message when it cannot fit.
+ */
+export async function prepareProfilePhoto(file: File): Promise<File | Blob> {
+  if (!(file instanceof Blob) || file.size === 0) {
+    throw new Error("Choose a photo for your profile picture.");
+  }
+  if (!file.type.startsWith("image/")) {
+    throw new Error("Profile pictures must be a JPG, PNG or WebP image.");
+  }
+  if (file.size <= PROFILE_PHOTO_LIMIT) return file;
+  if (typeof createImageBitmap !== "function") {
+    throw new Error("That photo is over 80 KB and this browser cannot resize it. Choose a smaller photo.");
+  }
+
+  const bitmap = await createImageBitmap(file).catch(() => null);
+  if (!bitmap) throw new Error("That photo could not be read. Choose a different one.");
+
+  const canvas = document.createElement("canvas");
+  const context = canvas.getContext("2d");
+  if (!context) {
+    bitmap.close?.();
+    throw new Error("Your device could not resize that photo. Choose a smaller photo.");
+  }
+
+  try {
+    for (const max of [512, 400, 320, 240]) {
+      const scale = Math.min(1, max / Math.max(bitmap.width, bitmap.height));
+      canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+      canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+      context.fillStyle = "#ffffff";
+      context.fillRect(0, 0, canvas.width, canvas.height);
+      context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+      for (const quality of [0.9, 0.8, 0.7, 0.6, 0.5, 0.4]) {
+        const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/jpeg", quality));
+        if (blob && blob.size <= PROFILE_PHOTO_LIMIT) {
+          return new File([blob], "profile.jpg", { type: "image/jpeg" });
+        }
+      }
+    }
+  } finally {
+    bitmap.close?.();
+  }
+
+  throw new Error("That photo is still over 80 KB after resizing. Choose a smaller photo.");
+}
+
 /**
  * Upload one file and return its public https URL plus the Cloudinary resource
  * type. Throws an Error with a message that is safe to show to the user.
